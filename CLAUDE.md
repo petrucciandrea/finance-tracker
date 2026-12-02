@@ -443,6 +443,10 @@ one row.
 columns apart). They add to `total_net_worth` and the history chart, but never to
 `total_cash_balance` — a car or a gold bar doesn't extend the survival budget's runway or
 fund a waterfall rung.
+The history chart (`period=all`) starts at the first account or portfolio movement, not at
+the oldest asset's purchase: a car bought years before tracking began would draw years of "net
+worth = the car" and then a cliff when the opening balances land. Assets set the start only
+when there are no movements at all.
 
 - **Vehicles** are one object, bought and sold whole (`/sell`, `/unsell`; purchase and
   sale live on the row). They depreciate at `depreciation_rate` per year, compounded daily

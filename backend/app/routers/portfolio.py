@@ -568,6 +568,10 @@ _PERIOD_DAYS = {
     PortfolioHistoryPeriod.six_months: 180,
     PortfolioHistoryPeriod.one_year: 365,
 }
+# Prices and rates are fetched from this many days before the chart's start: the first
+# sample takes the last quote on or before it, and a start on a weekend or a holiday
+# (1 January) has none of its own, so the series would begin with the asset missing.
+_QUOTE_LOOKBACK_DAYS = 7
 
 
 @router.get("/history", response_model=PortfolioHistoryResponse)
@@ -599,11 +603,16 @@ def portfolio_history(
     ledger = flat_rate_service.load_ledger(db, current_user)
     credit_ledger = credits_service.load_credit_ledger(db, current_user)
 
-    earliest_dates = (
-        [tx.date for tx in asset_transactions]
-        + [tx.date for tx in cash_transactions]
-        + [d for a in physical_assets if (d := physical_assets_service.acquired_on(a))]
-    )
+    # The chart starts with the accounts' first movement, not with the oldest physical
+    # asset: a car bought years before the user started tracking would otherwise draw
+    # years of "net worth = the car", then a cliff on the day the opening balances
+    # land. Before that first movement the picture is incomplete, so it isn't shown.
+    # Physical assets only set the start when there are no movements at all.
+    earliest_dates = [tx.date for tx in asset_transactions] + [tx.date for tx in cash_transactions]
+    if not earliest_dates:
+        earliest_dates = [
+            d for a in physical_assets if (d := physical_assets_service.acquired_on(a))
+        ]
     earliest = min(earliest_dates) if earliest_dates else today
 
     if period == PortfolioHistoryPeriod.all:
@@ -612,6 +621,7 @@ def portfolio_history(
         start_date = max(earliest, today - timedelta(days=_PERIOD_DAYS[period]))
 
     assets_by_id: dict[UUID, Asset] = {tx.asset_id: tx.asset for tx in asset_transactions}
+    quotes_from = start_date - timedelta(days=_QUOTE_LOOKBACK_DAYS)
 
     # One historical fetch per asset/currency backfills its entire series —
     # missing data for one asset shouldn't 500 the whole chart, so a fetch
@@ -620,7 +630,7 @@ def portfolio_history(
     for asset_id, asset in assets_by_id.items():
         try:
             price_history[asset_id] = asset_prices_service.get_price_history(
-                db, asset, start_date, today
+                db, asset, quotes_from, today
             )
         except AssetPriceUnavailable:
             price_history[asset_id] = {}
@@ -635,7 +645,7 @@ def portfolio_history(
         metal_assets[metal] = metal_asset
         try:
             price_history[metal_asset.id] = asset_prices_service.get_price_history(
-                db, metal_asset, start_date, today
+                db, metal_asset, quotes_from, today
             )
         except AssetPriceUnavailable:
             price_history[metal_asset.id] = {}
@@ -651,7 +661,7 @@ def portfolio_history(
             continue
         try:
             rate_history[currency] = get_rate_history(
-                db, currency, current_user.base_currency, start_date, today
+                db, currency, current_user.base_currency, quotes_from, today
             )
         except ExchangeRateUnavailable:
             rate_history[currency] = {}

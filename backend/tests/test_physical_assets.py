@@ -399,6 +399,43 @@ def test_history_includes_physical_assets_from_their_purchase(
     )
 
 
+def test_history_starts_with_the_first_movement_not_an_older_asset(
+    client: TestClient,
+    registered_user: dict,
+    checking_account: dict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A car bought long before the user started tracking must not draw years of
+    # "net worth = the car" followed by a cliff when the accounts' history begins.
+    monkeypatch.setattr(
+        "app.routers.portfolio.get_rate_history",
+        lambda db, from_currency, to_currency, start_date, end_date: {},
+    )
+    headers = registered_user["auth_headers"]
+    bought = date.today() - timedelta(days=900)
+    _create(client, headers, _vehicle(purchase_date=bought.isoformat()))
+    first_movement = date.today() - timedelta(days=20)
+    response = client.post(
+        "/api/v1/transactions",
+        json={
+            "account_id": checking_account["id"],
+            "amount": "1000.00",
+            "currency": "EUR",
+            "date": first_movement.isoformat(),
+            "description": "Saldo",
+            "type": "income",
+        },
+        headers=headers,
+    )
+    assert response.status_code == 201, response.text
+
+    points = client.get("/api/v1/portfolio/history?period=all", headers=headers).json()["points"]
+    assert points[0]["date"] == first_movement.isoformat()
+    # The car is still counted, at its value on that day.
+    assert Decimal(points[0]["total_physical_assets_value_base_currency"]) > 0
+    assert Decimal(points[0]["total_cash_balance_base_currency"]) == Decimal("1000")
+
+
 # ---------------------------------------------------------------------------
 # Metal positions: buys and partial sales by the gram
 # ---------------------------------------------------------------------------

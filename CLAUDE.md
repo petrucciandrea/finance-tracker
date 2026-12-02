@@ -186,20 +186,23 @@ existing user is refused, not overwritten. Cached prices and rates are not copie
 
 ### Demo user: `make seed-demo`, real prices, never invented ones
 `app/seed_demo.py` (re)creates `demo@example.com` (password in the script, overridable with
-`DEMO_PASSWORD`) with six months of history over several current accounts, savings, cash and
-three investment accounts (EUR ETFs/stock, USD stocks, USD crypto), plus physical assets (car,
-motorcycle, gold coins and jewellery, silver bars; metal costs derive from the real spot). The
-user is on a P.IVA forfettaria opened in June 2025 (`work_type = flat_rate`, no salary): monthly
-invoices that grow from ~600 € to ~5,000 €, so the 2026 advances (computed on a small 2025)
-fall far short of 2026's taxes; a "Conto Tasse" provision source gets the suggested share of each
-collection and pays every F24 already due. Invoices collected and F24s paid before the six-month
-window have no movement; the provision they imply is the tax account's opening balance. It refuses
-`ENVIRONMENT=production`. Prices and FX come from the real providers through the normal cache
-services, because `asset_prices` / `exchange_rates` / `assets` are **shared by every user**:
+`DEMO_PASSWORD`) with history from **1 January 2025** (fixed, not relative to today) over several
+current accounts, savings, cash and three investment accounts (EUR ETFs/stock, USD stocks, USD
+crypto), plus physical assets (car, motorcycle, gold coins and jewellery, silver bars; metal costs
+derive from the real spot) with past vehicle deadlines done and paid. The story: an employee until
+May 2025 (salary, then final pay and TFR), on a P.IVA forfettaria from June 2025
+(`work_type = flat_rate`): monthly invoices that grow from ~900 € to ~5,500 €, so the 2026
+advances (computed on a small 2025) fall far short of 2026's taxes; a "Conto Tasse" provision
+source gets the suggested share of each collection and pays every F24 already due. The first year
+is lean: the ETF plan and transfers to savings pause and the savings account tops up the current
+one. A few dinners/holidays are fronted for friends (credits), the latest only partly repaid.
+Crypto is bought only within the last ~355 days: CoinGecko's free tier refuses older history. It
+refuses `ENVIRONMENT=production`. Prices and FX come from the real providers through the normal
+cache services, because `asset_prices` / `exchange_rates` / `assets` are **shared by every user**:
 made-up quotes would corrupt the owner's real valuations. So it needs network, and any failed
 fetch aborts before the commit. Spending is seeded (`random.Random(2026)`) and the run is
 rejected, writing nothing, if any account would be overdrawn. `--reset` erases the demo user with
-`erase_user`; the dates are relative to today, so the window slides with each run.
+`erase_user`; vehicle deadlines and the crypto window are relative to today.
 
 ### Retention: purge only what nothing points at
 `python -m app.purge` (`make purge`, `make purge-dry` to preview) applies

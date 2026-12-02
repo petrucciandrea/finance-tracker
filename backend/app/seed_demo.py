@@ -1,5 +1,5 @@
 """
-Create a demo user with six months of history: `python -m app.seed_demo [--reset]`.
+Create a demo user with history since January 2025: `python -m app.seed_demo [--reset]`.
 
 For local use only (it refuses to run when ENVIRONMENT=production). Everything is
 written straight through the ORM and the same service helpers the routers use, so
@@ -12,9 +12,11 @@ tables, which every user (the owner's real account included) reads from. So this
 needs network access, and a failed fetch aborts the whole run before anything is
 committed.
 
-The demo user is a freelance designer on a P.IVA forfettaria opened in June 2025: no
-salary, the income is invoices, a share of each goes to a tax account, and the F24s
-already due are paid from it (see `Seeder.flat_rate`).
+The demo user is a graphic designer, employed until May 2025, who then opened a P.IVA
+forfettaria in June 2025: the salary stops, the TFR arrives, the income becomes invoices,
+a share of each goes to a tax account and the F24s already due are paid from it (see
+`Seeder.flat_rate`). The first year is lean: the ETF plan and the transfers to savings
+pause, and the savings account tops up the current account until the invoices grow.
 
 The random generator is seeded: the same day gives the same spending, which makes the
 demo reproducible. `--reset` erases the demo user first (same erasure as GDPR art. 17).
@@ -66,7 +68,10 @@ DEMO_EMAIL = "demo@example.com"
 # Known on purpose: this account only ever exists in a local database.
 DEMO_PASSWORD = os.environ.get("DEMO_PASSWORD", "DemoPass2026!")
 BASE_CURRENCY = "EUR"
-MONTHS = 6
+# CoinGecko's free API refuses history older than a year: keep a margin.
+CRYPTO_HISTORY_DAYS = 355
+# Fixed, not relative to today: the story (a job, then the P.IVA) has dates of its own.
+HISTORY_START = date_(2025, 1, 1)
 
 CENT = Decimal("0.01")
 
@@ -98,9 +103,20 @@ EXPENSE_TREE: list[tuple[str, str, list[tuple[str, str | None]]]] = [
     (
         "Trasporti",
         "primary",
-        [("Carburante", None), ("Assicurazione auto", None), ("Treni e mezzi", "useful")],
+        [
+            ("Carburante", None),
+            ("Assicurazione veicoli", None),
+            ("Bollo veicoli", None),
+            ("Manutenzione veicoli", None),
+            ("Treni e mezzi", "useful"),
+        ],
     ),
     ("Salute", "primary", [("Farmacia", None), ("Visite mediche", None)]),
+    (
+        "Lavoro",
+        "primary",
+        [("Software e abbonamenti", None), ("Attrezzatura", "useful"), ("Commercialista", None)],
+    ),
     (
         "Svago",
         "discretionary",
@@ -116,7 +132,7 @@ EXPENSE_TREE: list[tuple[str, str, list[tuple[str, str | None]]]] = [
     # Where the F24s land: on the cash basis a tax is spend when it's paid.
     ("Tasse", "primary", []),
 ]
-INCOME_CATEGORIES = ["Fatture", "Interessi", "Dividendi", "Rimborsi"]
+INCOME_CATEGORIES = ["Stipendio", "Fatture", "Interessi", "Dividendi", "Rimborsi"]
 TRANSFER_CATEGORIES = [
     "Risparmio",
     "Investimenti",
@@ -134,16 +150,59 @@ ACTIVITY_START = date_(2025, 6, 3)
 FIRST_CLIENTS = ["Panificio Rinaldi", "B&B Le Rondini", "Studio Dentistico Galli"]
 RETAINER_CLIENT = "Rossi Digital Srl"
 PROJECT_CLIENTS = ["Studio Bianchi Architetti", "Ferretti Comunicazione", "Agenzia Lumen"]
-# Monthly fees grow by this much from the first month: ~600 € in June 2025, ~5,000 € by
+# Monthly fees grow by this much from the first month: ~900 € in June 2025, ~5,500 € by
 # late 2026. That growth is the point: the 2026 advances, computed on a small 2025, cover
 # a fraction of 2026's taxes, and the June 2027 balance shows what is left.
-FIRST_MONTH_FEES = 600
+FIRST_MONTH_FEES = 900
 MONTHLY_GROWTH = 280
 # Above this a month's work is split between the retainer and a project.
 SPLIT_ABOVE = 2000
 # A bollo debit due this close is shown as authorised on the AdE portal
 # (scheduled); one further off is left for the user to arrange.
 SCHEDULE_BOLLO_WITHIN = timedelta(days=30)
+
+# Before the P.IVA: an employee, paid on the 27th; the last salary is May's.
+EMPLOYER = "Studio Grafico Verdi Srl"
+MONTHLY_SALARY = 2380
+LAST_SALARY = (2025, 5)
+# The lean first year, as (first, last) months: the ETF plan stops with the salary and
+# restarts once the invoices cover the month; the transfers to savings wait longer.
+PAC_PAUSED = ((2025, 6), (2026, 4))
+SAVINGS_PAUSED = ((2025, 6), (2026, 6))
+MONTH_NAMES = [
+    "",
+    "gennaio",
+    "febbraio",
+    "marzo",
+    "aprile",
+    "maggio",
+    "giugno",
+    "luglio",
+    "agosto",
+    "settembre",
+    "ottobre",
+    "novembre",
+    "dicembre",
+]
+
+# Vehicle deadlines: how often each comes back, where its expense is filed, its label.
+DEADLINE_EVERY_MONTHS = {"insurance": 12, "road_tax": 12, "service": 12, "inspection": 24}
+DEADLINE_CATEGORY = {
+    "insurance": "Assicurazione veicoli",
+    "road_tax": "Bollo veicoli",
+    "service": "Manutenzione veicoli",
+    "inspection": "Manutenzione veicoli",
+}
+DEADLINE_LABEL = {
+    "insurance": "Assicurazione",
+    "road_tax": "Bollo",
+    "service": "Tagliando",
+    "inspection": "Revisione",
+}
+
+
+def paused(window: tuple[tuple[int, int], tuple[int, int]], year: int, month: int) -> bool:
+    return window[0] <= (year, month) <= window[1]
 
 
 def create_categories(db: Session, user: User) -> dict[str, Category]:
@@ -184,14 +243,18 @@ class Seeder:
         self.user = user
         self.today = today
         self.rng = random.Random(2026)
-        first_of_month = today.replace(day=1)
-        month_index = first_of_month.year * 12 + first_of_month.month - 1 - MONTHS
-        self.start = date_(month_index // 12, month_index % 12 + 1, 1)
+        if today < add_months(HISTORY_START, 2):
+            sys.exit(f"The demo's story starts on {HISTORY_START}: today is too early for it.")
+        self.start = HISTORY_START
+        # The first crypto buy: as far back as CoinGecko's free history reaches. Until
+        # then the exchange account holds dollars (stablecoins) and nothing else.
+        self.crypto_start = max(self.start, today - timedelta(days=CRYPTO_HISTORY_DAYS))
         self.cat: dict[str, Category] = {}
         self.acc: dict[str, Account] = {}
         self.assets: dict[str, Asset] = {}
         self.price_history: dict[str, dict[date_, Decimal]] = {}
-        self.held: dict[str, Decimal] = defaultdict(Decimal)
+        # (day, signed quantity) per symbol: what was held on a given day (dividends).
+        self.trades: dict[str, list[tuple[date_, Decimal]]] = defaultdict(list)
 
     # -- small helpers ------------------------------------------------------
 
@@ -223,6 +286,9 @@ class Seeder:
     def amount(self, low: float, high: float) -> Decimal:
         return money(self.rng.uniform(low, high))
 
+    def held_on(self, symbol: str, day: date_) -> Decimal:
+        return sum((q for d, q in self.trades[symbol] if d <= day), Decimal(0))
+
     # -- writers ------------------------------------------------------------
 
     def spend(self, account: str, day: date_ | None, value: Decimal, category: str, desc: str):
@@ -235,23 +301,65 @@ class Seeder:
             return
         self._tx(account, day, value, category, desc, "income")
 
-    def _tx(self, account: str, day: date_, signed: Decimal, category: str, desc: str, type_: str):
+    def _tx(
+        self,
+        account: str,
+        day: date_,
+        signed: Decimal,
+        category: str,
+        desc: str,
+        type_: str,
+        **extra: object,
+    ) -> Transaction:
         acct = self.acc[account]
         rate = get_rate(self.db, acct.currency, BASE_CURRENCY, day)
-        self.db.add(
-            Transaction(
-                account_id=acct.id,
-                category_id=self.cat[category].id,
-                amount=signed,
-                currency=acct.currency,
-                amount_base_currency=signed * rate,
-                exchange_rate=rate,
-                date=day,
-                description=desc,
-                type=type_,
-                source="manual",
-            )
+        tx = Transaction(
+            account_id=acct.id,
+            category_id=self.cat[category].id,
+            amount=signed,
+            currency=acct.currency,
+            amount_base_currency=signed * rate,
+            exchange_rate=rate,
+            date=day,
+            description=desc,
+            type=type_,
+            source="manual",
+            **extra,
         )
+        self.db.add(tx)
+        return tx
+
+    def front(
+        self,
+        account: str,
+        day: date_ | None,
+        total: Decimal,
+        lent: Decimal,
+        category: str,
+        desc: str,
+        repayments: list[tuple[int, Decimal, str]],
+    ) -> None:
+        """
+        Pay for a group (the user's own share is total − lent), then the friends pay
+        back: (days later, amount, description). A repayment still ahead of today is left
+        out, so a recent one shows as an open credit.
+        """
+        if day is None:
+            return
+        expense = self._tx(account, day, -total, category, desc, "expense", lent_amount=lent)
+        self.db.flush()
+        for after, value, who in repayments:
+            paid = day + timedelta(days=after)
+            if paid <= self.today:
+                self._tx(
+                    account,
+                    paid,
+                    value,
+                    "Rimborsi",
+                    who,
+                    "income",
+                    repays_transaction_id=expense.id,
+                )
 
     def transfer(self, src: str, dst: str, day: date_ | None, value: Decimal, desc: str, cat: str):
         if day is None:
@@ -301,7 +409,9 @@ class Seeder:
         for symbol, asset_type in symbols.items():
             asset = asset_prices.find_or_create_asset(self.db, symbol, asset_type)
             self.assets[symbol] = asset
-            history = asset_prices.get_price_history(self.db, asset, window_start, self.today)
+            # CoinGecko's free tier serves the last 365 days only: crypto starts later.
+            first = self.crypto_start if asset_type == "crypto" else window_start
+            history = asset_prices.get_price_history(self.db, asset, first, self.today)
             if not history:
                 sys.exit(f"No price history available for {symbol}.")
             self.price_history[symbol] = history
@@ -357,7 +467,7 @@ class Seeder:
             description=f"{'Acquisto' if kind == 'buy' else 'Vendita'} {symbol}",
             category_id=self.cat["Investimenti"].id,
         )
-        self.held[symbol] += quantity if kind == "buy" else -quantity
+        self.trades[symbol].append((day, quantity if kind == "buy" else -quantity))
         self.db.add(
             AssetTransaction(
                 account_id=acct.id,
@@ -378,13 +488,13 @@ class Seeder:
     def build(self) -> None:
         self.cat = create_categories(self.db, self.user)
 
-        # Several current accounts on purpose: the bank where the salary lands, a card
-        # for daily spending, and one for the fixed costs of the house.
-        self.open_account("intesa", "Intesa Sanpaolo", "checking", "EUR", money(3500))
-        self.open_account("revolut", "Revolut", "checking", "EUR", money(500))
-        self.open_account("n26", "N26 Casa", "checking", "EUR", money(400))
-        self.open_account("deposito", "Conto Deposito", "savings", "EUR", money(6000))
-        self.open_account("auto", "Salvadanaio Auto", "savings", "EUR", money(1800))
+        # Several current accounts on purpose: the bank where the salary (later the
+        # invoices) lands, a card for daily spending, and one for the fixed costs of the house.
+        self.open_account("intesa", "Intesa Sanpaolo", "checking", "EUR", money(7000))
+        self.open_account("revolut", "Revolut", "checking", "EUR", money(700))
+        self.open_account("n26", "N26 Casa", "checking", "EUR", money(500))
+        self.open_account("deposito", "Conto Deposito", "savings", "EUR", money(12000))
+        self.open_account("auto", "Salvadanaio Auto", "savings", "EUR", money(1200))
         self.open_account("contanti", "Contanti", "cash", "EUR", money(120))
         self.open_account("directa", "Directa", "investment", "EUR", money(5000))
         self.open_account("ibkr", "Interactive Brokers", "investment", "USD", money(10500))
@@ -418,12 +528,38 @@ class Seeder:
 
     def month_of_current_accounts(self, year: int, month: int) -> None:
         on, rng = self.on, self.rng
+        freelance = (year, month) > LAST_SALARY
+        saving = not paused(SAVINGS_PAUSED, year, month)
 
-        # Income comes from the invoices (see `flat_rate`), not from a salary.
+        # The salary until May 2025; after that the income is invoices (see `flat_rate`).
+        if not freelance:
+            self.earn(
+                "intesa",
+                on(year, month, 27),
+                money(MONTHLY_SALARY),
+                "Stipendio",
+                f"Stipendio {MONTH_NAMES[month]} — {EMPLOYER}",
+            )
+        else:
+            self.spend(
+                "intesa",
+                on(year, month, 14),
+                money("61.49"),
+                "Software e abbonamenti",
+                "Adobe Creative Cloud",
+            )
+            if month % 3 == 0 and (year, month) >= (2025, 9):
+                self.spend(
+                    "intesa",
+                    on(year, month, 15),
+                    money(120),
+                    "Commercialista",
+                    "Commercialista — quota trimestrale",
+                )
 
         # Moving money between own accounts
         self.transfer(
-            "intesa", "n26", on(year, month, 1), money(1000), "Ricarica N26", "Ricarica conti"
+            "intesa", "n26", on(year, month, 1), money(930), "Ricarica N26", "Ricarica conti"
         )
         self.transfer(
             "intesa",
@@ -437,21 +573,26 @@ class Seeder:
             "intesa",
             "revolut",
             on(year, month, 16),
-            money(300),
+            money(350),
             "Ricarica Revolut",
             "Ricarica conti",
         )
-        self.transfer(
-            "intesa",
-            "deposito",
-            on(year, month, 28),
-            money(250),
-            "Accantonamento mensile",
-            "Risparmio",
-        )
-        self.transfer(
-            "intesa", "directa", on(year, month, 4), money(300), "PAC mensile", "Investimenti"
-        )
+        if saving:
+            self.transfer(
+                "intesa",
+                "deposito",
+                on(year, month, 28),
+                money(300),
+                "Accantonamento mensile",
+                "Risparmio",
+            )
+            self.transfer(
+                "intesa", "auto", on(year, month, 28), money(150), "Salvadanaio auto", "Risparmio"
+            )
+        if not paused(PAC_PAUSED, year, month):
+            self.transfer(
+                "intesa", "directa", on(year, month, 4), money(300), "PAC mensile", "Investimenti"
+            )
         self.transfer(
             "revolut",
             "contanti",
@@ -595,155 +736,223 @@ class Seeder:
                 "Ristoranti e bar",
                 rng.choice(["Caffè", "Panino", "Gelato"]),
             )
+        self.spend(
+            "contanti",
+            self.random_day(year, month),
+            self.amount(8, 25),
+            "Spesa",
+            "Mercato rionale",
+        )
 
     def one_offs(self) -> None:
-        """Things that don't happen every month, pinned to the months they make sense in."""
-        # Anchored to the seeded window rather than hard-coded months, so the story
-        # still has a bonus, a holiday and so on whenever the command is run.
-        months = self.months()
+        """Things that don't happen every month, on the dates they make sense on."""
+        at = self.on
 
-        def in_window(offset: int, day: int) -> date_ | None:
-            if offset >= len(months):
-                return None
-            year, month = months[offset]
-            return self.on(year, month, day)
+        # 2025, still employed: a few ordinary extras.
+        self.spend("intesa", at(2025, 1, 14), money(145), "Abbigliamento", "Saldi invernali")
+        self.spend("intesa", at(2025, 3, 11), money(90), "Visite mediche", "Visita dermatologica")
+        self.front(
+            "revolut",
+            at(2025, 3, 22),
+            money(240),
+            money(180),
+            "Ristoranti e bar",
+            "Cena di compleanno (pago io per tutti)",
+            [
+                (1, money(60), "Satispay da Giulia"),
+                (2, money(60), "Bonifico da Marco"),
+                (6, money(60), "Satispay da Sara"),
+            ],
+        )
+        self.spend("revolut", at(2025, 5, 17), money(60), "Regali", "Regalo compleanno")
 
-        self.earn("revolut", in_window(2, 3), money(64), "Rimborsi", "Rimborso reso Zalando")
+        # June–July 2025: the job ends, the P.IVA opens.
+        self.earn(
+            "intesa",
+            at(2025, 6, 10),
+            money(2400),
+            "Stipendio",
+            f"Competenze di fine rapporto — {EMPLOYER}",
+        )
+        self.earn("intesa", at(2025, 7, 10), money(7400), "Stipendio", f"TFR — {EMPLOYER}")
         self.spend(
-            "intesa", in_window(1, 12), money(480), "Assicurazione auto", "Polizza RCA annuale"
+            "intesa",
+            at(2025, 6, 4),
+            money(250),
+            "Commercialista",
+            "Commercialista — apertura P.IVA",
         )
-        self.spend("intesa", in_window(1, 20), money(90), "Visite mediche", "Visita dermatologica")
-        self.spend("intesa", in_window(4, 9), money(120), "Visite mediche", "Visita oculistica")
-        self.spend("revolut", in_window(2, 21), money(229), "Elettronica", "Cuffie wireless")
-        self.spend("revolut", in_window(2, 30), money(60), "Regali", "Regalo compleanno")
-        # The summer holiday, paid for out of the savings account.
+        self.spend(
+            "intesa", at(2025, 6, 16), money(1349), "Attrezzatura", "MacBook Air per il lavoro"
+        )
+        self.spend(
+            "intesa",
+            at(2025, 7, 2),
+            money(96),
+            "Software e abbonamenti",
+            "Dominio e hosting portfolio",
+        )
+        # A cheap holiday in the lean year.
+        self.spend("revolut", at(2025, 8, 4), money(180), "Voli", "Volo Ryanair")
+        self.spend("revolut", at(2025, 8, 9), money(320), "Alloggi", "Booking.com")
+        self.spend("intesa", at(2025, 9, 16), money(120), "Visite mediche", "Visita oculistica")
+        self.front(
+            "revolut",
+            at(2025, 9, 26),
+            money(180),
+            money(120),
+            "Cinema e eventi",
+            "Biglietti concerto (3)",
+            [(3, money(60), "Satispay da Luca"), (11, money(60), "Satispay da Sara")],
+        )
+        # The savings account carries the months the invoices don't yet cover.
+        for day, value in [
+            ((2025, 10, 6), 2000),
+            ((2025, 12, 5), 2000),
+            ((2026, 2, 6), 2000),
+            ((2026, 4, 7), 1500),
+        ]:
+            self.transfer(
+                "deposito", "intesa", at(*day), money(value), "Prelievo dai risparmi", "Risparmio"
+            )
+        self.earn("revolut", at(2025, 11, 7), money(64), "Rimborsi", "Rimborso reso Zalando")
+        self.spend("revolut", at(2025, 12, 13), money(285), "Regali", "Regali di Natale")
+
+        # 2026: the work grows.
+        self.spend("revolut", at(2026, 1, 10), money(120), "Abbigliamento", "Saldi invernali")
+        self.spend("intesa", at(2026, 3, 18), money(160), "Visite mediche", "Dentista — pulizia")
+        self.spend("intesa", at(2026, 4, 14), money(389), "Attrezzatura", 'Monitor 27" 4K')
+        self.spend(
+            "intesa",
+            at(2026, 6, 12),
+            money(450),
+            "Commercialista",
+            "Commercialista — dichiarazione dei redditi",
+        )
+        self.spend(
+            "intesa",
+            at(2026, 7, 2),
+            money(96),
+            "Software e abbonamenti",
+            "Dominio e hosting portfolio",
+        )
+        # The summer holiday, partly out of the savings account; the house is shared.
         self.transfer(
-            "deposito", "revolut", in_window(3, 14), money(800), "Risparmi per vacanza", "Risparmio"
+            "deposito", "revolut", at(2026, 7, 13), money(1200), "Risparmi per vacanza", "Risparmio"
         )
-        self.spend("revolut", in_window(3, 15), money(340), "Voli", "Volo Ryanair")
-        self.spend("revolut", in_window(4, 6), money(520), "Alloggi", "Booking.com")
+        self.spend("revolut", at(2026, 7, 14), money(340), "Voli", "Volo ITA Airways")
+        self.front(
+            "revolut",
+            at(2026, 7, 20),
+            money(1360),
+            money(680),
+            "Alloggi",
+            "Casa vacanze in Puglia (metà a Giulia e Marco)",
+            [(4, money(340), "Bonifico da Giulia"), (30, money(340), "Bonifico da Marco")],
+        )
+        self.spend("revolut", at(2026, 9, 21), money(229), "Elettronica", "Cuffie wireless")
+        self.spend("revolut", at(2026, 9, 30), money(60), "Regali", "Regalo compleanno")
+        self.spend(
+            "intesa", at(2026, 11, 27), money(699), "Elettronica", "Smartphone (Black Friday)"
+        )
+        self.earn("revolut", at(2026, 11, 9), money(48), "Rimborsi", "Rimborso reso Amazon")
+        # Recent, only partly paid back: an open credit in net worth.
+        self.front(
+            "revolut",
+            at(2026, 11, 21),
+            money(168),
+            money(126),
+            "Ristoranti e bar",
+            "Cena di gruppo (pago io per 4)",
+            [(2, money(42), "Satispay da Luca"), (3, money(42), "Satispay da Sara")],
+        )
+
         # Interest on the savings account, credited at month end.
-        for year, month in months:
+        for year, month in self.months():
             last = date_(year, month, calendar.monthrange(year, month)[1])
             if last <= self.today:
-                self.earn("deposito", last, self.amount(9.5, 12.5), "Interessi", "Interessi netti")
+                self.earn("deposito", last, self.amount(9.5, 14.5), "Interessi", "Interessi netti")
 
     def investments(self) -> None:
-        months = self.months()
+        at = self.on
         s = self.start
         first_trading = self.business_day(s + timedelta(days=1))
 
-        # Directa: a lump sum already invested at the start, then a monthly plan.
+        # Directa: a lump sum already invested at the start, then a monthly plan that
+        # pauses in the first lean months of the P.IVA.
         self.trade(
             "directa", "VWCE.DE", first_trading, "buy", budget=money(2000), fee=money("2.95")
         )
         self.trade(
             "directa", "EUNL.DE", first_trading, "buy", budget=money(1300), fee=money("2.95")
         )
-        for year, month in months:
+        for year, month in self.months():
+            if paused(PAC_PAUSED, year, month):
+                continue
             self.trade(
                 "directa",
                 "EUNL.DE",
-                self.on(year, month, 5),
+                at(year, month, 5),
                 "buy",
                 budget=money(285),
                 fee=money("2.95"),
             )
-        if len(months) > 1:
-            self.trade(
-                "directa",
-                "ENI.MI",
-                self.on(*months[1], 6),
-                "buy",
-                budget=money(1100),
-                fee=money("2.95"),
-            )
-        if len(months) > 5:
-            # Partial sale: gives the portfolio a realised result.
-            self.trade(
-                "directa",
-                "ENI.MI",
-                self.on(*months[5], 15),
-                "sell",
-                quantity=Decimal(30),
-                fee=money("2.95"),
-            )
+        self.trade(
+            "directa", "ENI.MI", at(2025, 2, 6), "buy", budget=money(1100), fee=money("2.95")
+        )
+        # Partial sale: gives the portfolio a realised result.
+        self.trade(
+            "directa", "ENI.MI", at(2026, 9, 15), "sell", quantity=Decimal(30), fee=money("2.95")
+        )
 
         # Interactive Brokers: US stocks in dollars.
         usd_day = self.business_day(s + timedelta(days=2))
         self.trade("ibkr", "AAPL", usd_day, "buy", budget=money(3000), fee=money(1))
         self.trade("ibkr", "MSFT", usd_day, "buy", budget=money(3000), fee=money(1))
         self.trade("ibkr", "KO", usd_day, "buy", budget=money(1500), fee=money(1))
-        if len(months) > 2:
-            self.trade(
-                "ibkr", "NVDA", self.on(*months[2], 16), "buy", budget=money(1000), fee=money(1)
-            )
-        if len(months) > 5:
-            self.trade(
-                "ibkr", "AAPL", self.on(*months[5], 3), "buy", budget=money(800), fee=money(1)
-            )
-            self.trade(
-                "ibkr", "KO", self.on(*months[5], 22), "sell", quantity=Decimal(10), fee=money(1)
-            )
-        # Quarterly dividend on Coca-Cola, after the first lot is held.
-        ko_held = self.held["KO"]
-        for offset in (3, 6):
-            if offset < len(months):
-                year, month = months[offset]
-                dividend = (ko_held * Decimal("0.51") * Decimal("0.85")).quantize(CENT)
-                self.earn(
-                    "ibkr", self.on(year, month, 1), dividend, "Dividendi", "Dividendo KO (netto)"
-                )
+        # Bought into the April 2025 sell-off.
+        self.trade("ibkr", "NVDA", at(2025, 4, 16), "buy", budget=money(1000), fee=money(1))
+        self.trade("ibkr", "AAPL", at(2026, 11, 3), "buy", budget=money(800), fee=money(1))
+        self.trade("ibkr", "KO", at(2026, 11, 20), "sell", quantity=Decimal(10), fee=money(1))
+        # Coca-Cola's quarterly dividend on the shares held, net of the 15% US withholding.
+        for year in range(s.year, self.today.year + 1):
+            for month, dom in ((4, 1), (7, 1), (10, 1), (12, 15)):
+                paid = at(year, month, dom)
+                if paid is None:
+                    continue
+                shares = self.held_on("KO", paid)
+                dividend = (shares * Decimal("0.51") * Decimal("0.85")).quantize(CENT)
+                self.earn("ibkr", paid, dividend, "Dividendi", "Dividendo KO (netto)")
 
-        # Binance: crypto, in dollars.
-        crypto_day = s + timedelta(days=5)
-        self.trade(
-            "binance",
-            "BTC",
-            crypto_day,
-            "buy",
-            budget=money(1500),
-            fee_pct=Decimal("0.001"),
-            decimals=6,
-        )
+        # Binance: crypto, in dollars, bought within the year CoinGecko has prices for.
+        def crypto_day(days: int) -> date_ | None:
+            day = self.crypto_start + timedelta(days=days)
+            return day if day <= self.today else None
+
+        crypto_buys: list[tuple[str, date_ | None, int, int]] = [
+            ("BTC", crypto_day(5), 1500, 6),
+            ("ETH", crypto_day(5), 800, 6),
+            ("SOL", crypto_day(80), 400, 4),
+            ("BTC", crypto_day(240), 300, 6),
+        ]
+        for symbol, day, budget, decimals in crypto_buys:
+            self.trade(
+                "binance",
+                symbol,
+                day,
+                "buy",
+                budget=money(budget),
+                fee_pct=Decimal("0.001"),
+                decimals=decimals,
+            )
         self.trade(
             "binance",
             "ETH",
-            crypto_day,
-            "buy",
-            budget=money(800),
+            crypto_day(340),
+            "sell",
+            quantity=Decimal("0.05"),
             fee_pct=Decimal("0.001"),
-            decimals=6,
         )
-        if len(months) > 2:
-            self.trade(
-                "binance",
-                "SOL",
-                self.on(*months[2], 9),
-                "buy",
-                budget=money(400),
-                fee_pct=Decimal("0.001"),
-                decimals=4,
-            )
-        if len(months) > 4:
-            self.trade(
-                "binance",
-                "BTC",
-                self.on(*months[4], 11),
-                "buy",
-                budget=money(300),
-                fee_pct=Decimal("0.001"),
-                decimals=6,
-            )
-        if len(months) > 5:
-            self.trade(
-                "binance",
-                "ETH",
-                self.on(*months[5], 29),
-                "sell",
-                quantity=Decimal("0.05"),
-                fee_pct=Decimal("0.001"),
-            )
 
     # -- physical assets ----------------------------------------------------
 
@@ -808,19 +1017,58 @@ class Seeder:
         in_days: int,
         amount: Decimal | None = None,
         account: str | None = None,
+        past_cost: Decimal | None = None,
     ) -> None:
-        """A renewal relative to today: the window slides, and so do the reminders."""
+        """
+        The next renewal, relative to today so the reminders stay current, plus the
+        occurrences already behind it in the history: done a few days early, each paid
+        with an ordinary expense (a deadline is a reminder, not a movement). Past ones
+        cost `past_cost`, or a little less than this year's amount.
+        """
+        due = self.today + timedelta(days=in_days)
         self.db.add(
             VehicleDeadline(
                 user_id=self.user.id,
                 physical_asset_id=vehicle.id,
                 kind=kind,
-                due_date=self.today + timedelta(days=in_days),
+                due_date=due,
                 amount=amount,
                 currency=BASE_CURRENCY,
                 account_id=self.acc[account].id if account else None,
             )
         )
+        cost = past_cost if past_cost is not None else amount
+        if cost is None:
+            return
+        if past_cost is None:
+            cost = money(cost * Decimal("0.96"))
+        payer = account or "intesa"
+        back = 1
+        while True:
+            past_due = add_months(due, -DEADLINE_EVERY_MONTHS[kind] * back)
+            paid = self.business_day(past_due - timedelta(days=4))
+            if paid < self.start:
+                break
+            self.spend(
+                payer,
+                paid,
+                cost,
+                DEADLINE_CATEGORY[kind],
+                f"{DEADLINE_LABEL[kind]} {vehicle.name}",
+            )
+            self.db.add(
+                VehicleDeadline(
+                    user_id=self.user.id,
+                    physical_asset_id=vehicle.id,
+                    kind=kind,
+                    due_date=past_due,
+                    amount=cost,
+                    currency=BASE_CURRENCY,
+                    account_id=self.acc[payer].id,
+                    done_on=paid,
+                )
+            )
+            back += 1
 
     def add_metal(
         self,
@@ -833,7 +1081,7 @@ class Seeder:
         """
         A position built from (type, day, grams, dealer factor, paid from / collected into).
         A factor of None is a gift: no price, so the cost stays unknown. A day in the future
-        (the history is shorter than the story) skips the movement.
+        (the history ends before the story does) skips the movement.
         """
         fine = Decimal(purity)
         asset = PhysicalAsset(
@@ -880,13 +1128,10 @@ class Seeder:
             )
 
     def physical_assets(self) -> None:
-        months = self.months()
+        at = self.on
 
         def ago(days: int) -> date_:
             return self.business_day(self.start - timedelta(days=days))
-
-        def month_day(index: int, day: int) -> date_ | None:
-            return self.on(*months[index], day) if index < len(months) else None
 
         self.load_metal_spots(ago(160))
 
@@ -902,13 +1147,16 @@ class Seeder:
         scooter = self.add_vehicle(
             "Honda SH 350i", "motorcycle", date_(2024, 4, 12), money(5900), "0.10"
         )
-        # One renewal close enough to show in the alerts, paid from the current account.
+        # One renewal close enough to show in the alerts, paid from the current account;
+        # the earlier years' renewals are already in the history.
         self.add_deadline(golf, "insurance", 9, money(540), "intesa")
-        self.add_deadline(golf, "road_tax", 70, money(198), "intesa")
-        self.add_deadline(golf, "service", 150)
-        self.add_deadline(scooter, "inspection", 120, money(79))
+        self.add_deadline(golf, "road_tax", 70, money(198), "intesa", past_cost=money(198))
+        self.add_deadline(golf, "service", 150, past_cost=money(340))
+        self.add_deadline(scooter, "insurance", 130, money(265), "intesa")
+        self.add_deadline(scooter, "road_tax", 100, money(42), "intesa", past_cost=money(42))
+        self.add_deadline(scooter, "inspection", 120, money(79), past_cost=money(79))
 
-        # Gold coins: some already owned, one more bought from the savings account.
+        # Gold coins: some already owned, two more bought from the savings account.
         self.add_metal(
             "Sterline d'oro",
             "gold",
@@ -916,7 +1164,8 @@ class Seeder:
             "0.9167",
             [
                 ("buy", ago(110), "15.96", Decimal("1.06"), None),
-                ("buy", month_day(1, 22), "7.98", Decimal("1.06"), "deposito"),
+                ("buy", at(2025, 2, 21), "7.98", Decimal("1.06"), "deposito"),
+                ("buy", at(2026, 10, 22), "7.98", Decimal("1.06"), "deposito"),
             ],
         )
         # Inherited jewellery: weight known, cost unknown (a gift has no price).
@@ -927,7 +1176,8 @@ class Seeder:
             "0.75",
             [("buy", ago(140), "32.4", None, None)],
         )
-        # Silver bars: VAT makes them dear to buy; one sale at roughly melt value.
+        # Silver bars: VAT makes them dear to buy; one sale at roughly melt value, in
+        # the lean months after the P.IVA opened.
         self.add_metal(
             "Lingotti d'argento",
             "silver",
@@ -935,8 +1185,8 @@ class Seeder:
             "0.999",
             [
                 ("buy", ago(100), "500", Decimal("1.25"), None),
-                ("buy", month_day(3, 9), "250", Decimal("1.25"), "intesa"),
-                ("sell", month_day(5, 12), "100", Decimal("0.97"), "intesa"),
+                ("buy", at(2025, 4, 9), "250", Decimal("1.25"), "intesa"),
+                ("sell", at(2025, 10, 13), "100", Decimal("0.97"), "intesa"),
             ],
         )
 
@@ -999,9 +1249,10 @@ class Seeder:
         Invoices since ACTIVITY_START, a "Conto Tasse" that receives the suggested share
         of each collection and pays the F24s, and every F24 already due paid in full.
 
-        Most of the story predates the six-month window, where no account has history:
-        invoices collected before it have no income movement, and the provision they fed
-        is the tax account's opening balance (minus any F24 paid before the window).
+        The history starts before the P.IVA, so normally every invoice is collected inside
+        it and the tax account opens empty. The opening-balance path stays for a history
+        that would start later: invoices collected before it have no income movement, and
+        the provision they fed is the account's opening balance (minus the F24s paid).
         """
         settings_row = flat_rate_service.get_or_create_settings(self.db, self.user)
         settings_row.activity_start_date = ACTIVITY_START
@@ -1079,9 +1330,7 @@ class Seeder:
         invoices: list[Invoice] = []
         year, month, index = ACTIVITY_START.year, ACTIVITY_START.month, 0
         while True:
-            issued = self.business_day(
-                date_(year, month, calendar.monthrange(year, month)[1])
-            )
+            issued = self.business_day(date_(year, month, calendar.monthrange(year, month)[1]))
             if issued > self.today:
                 break
             target = (FIRST_MONTH_FEES + MONTHLY_GROWTH * index) * self.rng.uniform(0.9, 1.1)
@@ -1199,25 +1448,30 @@ class Seeder:
             .order_by(Transaction.date)
             .all()
         )
-        per_account: dict[object, list[Decimal]] = defaultdict(list)
-        for account_id, _day, net in rows:
-            per_account[account_id].append(Decimal(net))
+        per_account: dict[object, list[tuple[date_, Decimal]]] = defaultdict(list)
+        for account_id, day, net in rows:
+            per_account[account_id].append((day, Decimal(net)))
         result = {}
+        low_on: dict[str, date_ | None] = {}
         for key, account in self.acc.items():
-            running, lowest = Decimal(0), Decimal(0)
-            for net in per_account[account.id]:
+            running, lowest, lowest_day = Decimal(0), Decimal(0), None
+            for day, net in per_account[account.id]:
                 running += net
-                lowest = min(lowest, running)
+                if running < lowest:
+                    lowest, lowest_day = running, day
             result[key] = (running, lowest)
+            low_on[key] = lowest_day
         overdrawn = {k: v for k, v in result.items() if v[1] < 0}
         if overdrawn:
-            detail = ", ".join(f"{k} (low {v[1]})" for k, v in overdrawn.items())
+            detail = ", ".join(f"{k} (low {v[1]} on {low_on[k]})" for k, v in overdrawn.items())
             sys.exit(f"The generated history overdraws: {detail}. Nothing was written.")
         return result
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Create a demo user with six months of history.")
+    parser = argparse.ArgumentParser(
+        description="Create a demo user with history since January 2025."
+    )
     parser.add_argument("--reset", action="store_true", help="erase the demo user first")
     args = parser.parse_args(argv)
 

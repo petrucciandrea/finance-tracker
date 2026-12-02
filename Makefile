@@ -14,7 +14,7 @@ help:
 	@echo "purge          - apply the data retention rules (permanent)"
 	@echo "purge-dry      - show what purge would remove, change nothing"
 	@echo "create-user    - create an account: make create-user EMAIL=you@example.com"
-	@echo "seed-demo      - (re)create demo@example.com with 6 months of history (local only)"
+	@echo "seed-demo      - (re)create demo@example.com with history since Jan 2025 (local only)"
 	@echo "lint           - run ruff + mypy on the backend"
 	@echo "fmt            - auto-format backend code with ruff"
 	@echo "shell-backend  - open a shell in the backend container"

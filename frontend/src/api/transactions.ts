@@ -49,6 +49,11 @@ export async function listOpenCredits(): Promise<Transaction[]> {
   return data
 }
 
+export async function listAdvances(): Promise<Transaction[]> {
+  const { data } = await apiClient.get<Transaction[]>('/transactions/advances')
+  return data
+}
+
 export async function getSummary(params: TransactionSummaryParams = {}): Promise<TransactionSummaryResponse> {
   const { data } = await apiClient.get<TransactionSummaryResponse>('/transactions/summary', { params })
   return data

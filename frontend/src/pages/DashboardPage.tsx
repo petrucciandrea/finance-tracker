@@ -248,6 +248,16 @@ export function DashboardPage() {
           },
         ]
       : []),
+    // Money friends handed over for a spend not made yet: theirs, so out of net worth.
+    ...(nw && Number(nw.total_advances_value ?? 0) > 0
+      ? [
+          {
+            label: 'Anticipi ricevuti',
+            value: formatAmount(0 - Number(nw.total_advances_value), base),
+            sub: <Link to="/transactions" className="link">per spese da fare per altri</Link>,
+          },
+        ]
+      : []),
     // Taxes accrued on P.IVA income and advances paid ahead of it, already in
     // net worth. Two rows, not their net: the year's advances would otherwise
     // vanish into the taxes it has accrued so far.

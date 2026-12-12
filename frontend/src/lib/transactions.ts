@@ -10,6 +10,11 @@ export function repaysOf(tx: Pick<Transaction, 'repays'>): RepaymentLink[] {
   return (tx.repays as RepaymentLink[] | undefined) ?? []
 }
 
+// Read tolerantly for the same reason as `repaysOf`.
+export function isAdvance(tx: Pick<Transaction, 'awaiting_credit'>): boolean {
+  return tx.awaiting_credit === true
+}
+
 export function amountKind(transaction: Pick<Transaction, 'type' | 'amount'>): AmountKind {
   // A return is an expense with a positive amount: money coming in. Shown as
   // an expense it would get a forced minus and read as one more spend.
@@ -51,7 +56,7 @@ export interface TransactionTotals {
   count: number
   income: number // repayments of fronted money are not income
   expense: number // negative, own share only
-  repaid: number // cash that came back for fronted money (neither income nor spend)
+  repaid: number // cash that came back for fronted money, advances included (neither income nor spend)
   repaidCount: number
   // Real movements (non-transfer) as they hit the accounts, repayments included.
   cashNet: number
@@ -87,6 +92,10 @@ export function totals(transactions: Transaction[]): TransactionTotals {
       t.repaid += value - excess
       t.repaidCount += 1
       t.income += excess
+    } else if (tx.type === 'income' && isAdvance(tx)) {
+      // Money for a spend not made yet: the friend's, not income.
+      t.repaid += value
+      t.repaidCount += 1
     } else if (tx.type === 'income') {
       t.income += value
       t.incomeCount += 1

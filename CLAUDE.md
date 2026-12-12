@@ -20,7 +20,8 @@ Personal finance tracker, built in phases:
 7. **Credits and returns** — spend fronted for other people (a dinner on your card, friends pay you back
    in cash): `transactions.lent_amount` on the expense, `repayment_links` from the income that
    pays it back to each credit it closes (one bank movement may settle several), with
-   `repayment_excess` or a written-off shortfall when it isn't exact;
+   `repayment_excess` or a written-off shortfall when it isn't exact, and `awaiting_credit` on
+   money handed over before the spend exists (an advance);
    returns on your own purchases are positive expenses with `refunds_transaction_id`
 8. **Alerts** — a banner on every page (`GET /alerts`): accounts that can't cover, or barely
    cover, what's scheduled to leave them; F24 lines and vehicle deadlines due within two weeks
@@ -206,8 +207,9 @@ advances (computed on a small 2025) fall far short of 2026's taxes; a "Conto Tas
 source gets the suggested share of each collection and pays every F24 already due. The first year
 is lean: the ETF plan and transfers to savings pause and the savings account tops up the current
 one. A few dinners/holidays are fronted for friends (credits), the latest only partly repaid; one
-repayment is rounded up (excess), one falls short with the rest written off, and one
-transfer settles two credits at once. Two online orders
+repayment is rounded up (excess), one falls short with the rest written off, one
+transfer settles two credits at once, and an advance is paid before its spend (another still
+waits for its dinner). Two online orders
 are partly returned (resi).
 Crypto is bought only within the last ~355 days: CoinGecko's free tier refuses older history. It
 refuses `ENVIRONMENT=production`. Prices and FX come from the real providers through the normal
@@ -521,10 +523,10 @@ model (see Returns).
 
 Rules, all in `routers/transactions.py` / `services/credits.py`: a repayment is positive, in the
 **same currency** as the expense (credit is valued at the expense's rate; a second conversion
-would be needed otherwise), dated no earlier than it, and what the repayments of an expense close
-can't exceed `lent_amount` (422); these hold per link (`validate_repayment_links`), and the links
-add up to the amount minus the excess. An expense with live repayments can't be deleted, have its
-`lent_amount` cleared or lowered below what was repaid, or be moved after one (409). An income
+would be needed otherwise), and what the repayments of an expense close can't exceed
+`lent_amount` (422). **Any date**, earlier than the expense included (see Advances below); these hold per link (`validate_repayment_links`), and the links
+add up to the amount minus the excess. An expense with live repayments can't be deleted, or have its
+`lent_amount` cleared or lowered below what was repaid (409). An income
 already collecting an invoice can't become a repayment, nor the reverse (409). A CSV-imported
 income becomes a repayment through PATCH `repays` (`[]` turns it back). The API takes
 `repays: [{expense_id, amount}]`, or `repays_transaction_id` (+ `repayment_excess`) as shorthand
@@ -553,13 +555,26 @@ own spend for each linked credit, in the repayment's month and on its account, t
 in-kind offset pair below (cash doesn't move). The category is `shortfall_category_id`, or else
 each credit's own (the dinner's "Ristoranti", if still a live leaf), or "Varie".
 
+**Advances** (the friend pays today for next week's dinner): an income with
+`awaiting_credit` (CHECK: income, no excess, not a return; no links, app-enforced). It isn't
+income (`counts_as_income()` leaves it out) and files under "Rimborsi". In net worth it is a
+**debt**: `total_advances_value` / `total_advances_base_currency`, subtracted, so the cash it
+sits in doesn't raise net worth. Linking it makes it an ordinary repayment dated before its
+expense: from the expense (`settle_advances`, write-only on create/PATCH: oldest first, the one
+the credit can't take whole keeps an excess, one finding the credit closed is a 422) or from the
+advance itself (`repays`). Either way `set_links` clears the flag, so a row never holds both the
+flag and links (the router clears it before the excess too: the CHECK runs at every flush).
+`credits.CreditLedger.split_on` nets **per expense**: before the expense date a repayment is
+money held for the friend (a debt), not a credit closed early, so history reads right too.
+`GET /transactions/advances` lists those waiting.
+
 **Settled in kind** (the friend pays the *next* dinner instead of handing cash back):
 `POST /transactions/credit-offsets` → `credits.create_offset` writes, on one account and in one
 commit, the user's own share as an `expense` plus a repayment of the same amount, linked by
 `transactions.offset_transaction_id` (each leg points at the other). The legs cancel in cash
 (same rate, same account), the spend lands in the month of the offset with the category/necessity
 chosen (no category → "Varie"), and the credit closes; it is not income, as with any repayment.
-It reuses `validate_repayment`, so the cap, same-currency and date rules are the same, and a
+It reuses `validate_repayment`, so the cap and same-currency rules are the same (any date), and a
 closed account refuses it. Not `counterpart_transaction_id` on purpose: that pair is listed as
 one row (the positive leg is hidden) and mirrors category/description onto the other leg, which
 would put an expense category on an income. Deleting either leg retires both; amount/date edits

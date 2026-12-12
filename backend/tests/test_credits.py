@@ -359,13 +359,15 @@ def test_repayments_cannot_exceed_the_amount_fronted(
     assert _repay(client, headers, cash, expense, amount="25.00").status_code == 201
 
 
-def test_repayment_must_share_the_currency_and_not_precede_the_expense(
+def test_repayment_must_share_the_currency_but_may_precede_the_expense(
     client: TestClient, headers: dict, card: dict, cash: dict, restaurants: dict
 ) -> None:
     expense = _dinner(client, headers, card, restaurants)
 
     assert _repay(client, headers, cash, expense, currency="USD").status_code == 422
-    assert _repay(client, headers, cash, expense, on="2026-10-09").status_code == 422
+    # Money handed over before the dinner: a repayment dated before its expense.
+    early = _repay(client, headers, cash, expense, on="2026-10-09")
+    assert early.status_code == 201, early.text
 
 
 def test_repayment_reuses_an_existing_rimborsi_category_and_keeps_a_chosen_one(
@@ -416,10 +418,11 @@ def test_expense_with_repayments_cannot_be_deleted_or_shrunk(
         f"{TRANSACTIONS}/{expense['id']}", json={"lent_amount": None}, headers=headers
     )
     assert cleared.status_code == 409
+    # Moving it after the repayment is fine: the money then simply came first.
     later = client.patch(
         f"{TRANSACTIONS}/{expense['id']}", json={"date": "2026-11-03"}, headers=headers
     )
-    assert later.status_code == 409
+    assert later.status_code == 200, later.text
 
     # Deleting the repayment frees the expense and reopens the whole credit.
     assert client.delete(f"{TRANSACTIONS}/{repayment['id']}", headers=headers).status_code == 204
@@ -652,7 +655,6 @@ def test_offset_cannot_exceed_the_open_credit_or_change_currency(
     expense = _dinner(client, headers, card, restaurants)
 
     assert _offset(client, headers, card, expense, amount="75.01").status_code == 422
-    assert _offset(client, headers, card, expense, on="2026-10-09").status_code == 422
     usd = client.post(
         "/api/v1/accounts",
         json={"name": "Dollari", "type": "checking", "currency": "USD"},
@@ -664,6 +666,9 @@ def test_offset_cannot_exceed_the_open_credit_or_change_currency(
     # Nothing was written by the refusals.
     still_open = client.get(f"{TRANSACTIONS}/open-credits", headers=headers).json()
     assert Decimal(still_open[0]["repaid_amount"]) == 0
+    # Settled in kind before the dinner (the friend paid first): allowed, like
+    # any repayment that comes ahead of its expense.
+    assert _offset(client, headers, card, expense, on="2026-10-09").status_code == 201
 
 
 def test_offset_respects_a_closed_account(
@@ -1125,11 +1130,7 @@ def test_imported_income_split_over_several_credits_and_back(
     assert (
         client.patch(url, json={"repayment_excess": "2.00"}, headers=headers).status_code == 422
     )
-    # The expenses can't move after it or be deleted while it closes them.
-    moved = client.patch(
-        f"{TRANSACTIONS}/{taxi['id']}", json={"date": "2026-11-05"}, headers=headers
-    )
-    assert moved.status_code == 409
+    # The expenses can't be deleted while it closes them.
     assert client.delete(f"{TRANSACTIONS}/{dinner['id']}", headers=headers).status_code == 409
 
     unlinked = client.patch(url, json={"repays": []}, headers=headers)
@@ -1154,3 +1155,174 @@ def test_deleting_a_repayment_of_several_credits_reopens_them_all(
     assert Decimal(client.get(NET_WORTH, headers=headers).json()["total_credits_value"]) == 105
     # Nothing closes them any more, so the expenses can go.
     assert client.delete(f"{TRANSACTIONS}/{dinner['id']}", headers=headers).status_code == 204
+
+
+# ---------------------------------------------------------------------------
+# Advances: the money comes before the spend
+# ---------------------------------------------------------------------------
+
+def _advance(client: TestClient, headers: dict, account: dict, *, amount: str, on: str):
+    return _post(
+        client, headers, account_id=account["id"], amount=amount, currency="EUR", date=on,
+        type="income", awaiting_credit=True, description="Anticipo cena",
+    )
+
+
+def test_advance_is_not_income_and_is_held_in_net_worth(
+    client: TestClient,
+    headers: dict,
+    card: dict,
+    cash: dict,
+    db_session: Session,
+    registered_user: dict,
+) -> None:
+    response = _advance(client, headers, cash, amount="60.00", on="2026-10-01")
+
+    assert response.status_code == 201, response.text
+    advance = response.json()
+    assert advance["awaiting_credit"] is True
+    assert advance["repays"] == []
+    assert _category_name(client, headers, advance["category_id"]) == "Rimborsi"
+    assert _summary(client, headers, date_from="2026-10-01", date_to="2026-10-31") == []
+    user = db_session.query(User).filter_by(email=registered_user["email"]).one()
+    window = {"date_from": date(2026, 10, 1), "date_to": date(2026, 10, 31)}
+    assert income_total(db_session, user, **window) == Decimal("0")
+    # The cash is real, but it is the friend's until the dinner: net worth stays put.
+    net_worth = client.get(NET_WORTH, headers=headers).json()
+    assert Decimal(net_worth["total_advances_value"]) == Decimal("60")
+    assert Decimal(net_worth["total_cash_balance"]) == Decimal("1060")
+    assert Decimal(net_worth["total_net_worth"]) == Decimal("1000")
+    listed = client.get(f"{TRANSACTIONS}/advances", headers=headers).json()
+    assert [a["id"] for a in listed] == [advance["id"]]
+
+
+def test_expense_settles_advances_received_before_it(
+    client: TestClient,
+    headers: dict,
+    card: dict,
+    cash: dict,
+    restaurants: dict,
+    db_session: Session,
+    registered_user: dict,
+) -> None:
+    advance = _advance(client, headers, cash, amount="60.00", on="2026-10-01").json()
+
+    response = _post(
+        client, headers, account_id=card["id"], category_id=restaurants["id"],
+        amount="-100.00", currency="EUR", date="2026-10-10", type="expense",
+        description="Cena", lent_amount="75.00", settle_advances=[advance["id"]],
+    )
+
+    assert response.status_code == 201, response.text
+    dinner = response.json()
+    assert Decimal(dinner["repaid_amount"]) == Decimal("60")
+    linked = client.get(f"{TRANSACTIONS}/{advance['id']}", headers=headers).json()
+    assert linked["awaiting_credit"] is False
+    assert [(link["expense_id"], Decimal(link["amount"])) for link in linked["repays"]] == [
+        (dinner["id"], Decimal("60"))
+    ]
+    assert client.get(f"{TRANSACTIONS}/advances", headers=headers).json() == []
+    net_worth = client.get(NET_WORTH, headers=headers).json()
+    assert Decimal(net_worth["total_credits_value"]) == Decimal("15")
+    assert Decimal(net_worth["total_advances_value"]) == Decimal("0")
+
+    # History: before the dinner the money was held for the friend, after it
+    # only the 15 still to come is a credit.
+    user = db_session.query(User).filter_by(email=registered_user["email"]).one()
+    from app.services.credits import load_credit_ledger
+
+    ledger = load_credit_ledger(db_session, user)
+    assert ledger.split_on(date(2026, 10, 5)) == (Decimal("0"), Decimal("60"))
+    assert ledger.split_on(date(2026, 10, 10)) == (Decimal("15"), Decimal("0"))
+    # The spend is still only the user's 25, in October.
+    october = _summary(client, headers, date_from="2026-10-01", date_to="2026-10-31")
+    assert Decimal(october[0]["total_amount_base_currency"]) == Decimal("-25.00")
+
+
+def test_advance_above_the_credit_keeps_its_excess(
+    client: TestClient, headers: dict, card: dict, cash: dict, restaurants: dict
+) -> None:
+    advance = _advance(client, headers, cash, amount="80.00", on="2026-10-01").json()
+    dinner = _dinner(client, headers, card, restaurants)
+
+    linked = client.patch(
+        f"{TRANSACTIONS}/{dinner['id']}", json={"settle_advances": [advance["id"]]},
+        headers=headers,
+    )
+
+    assert linked.status_code == 200, linked.text
+    assert Decimal(linked.json()["repaid_amount"]) == Decimal("75")
+    fetched = client.get(f"{TRANSACTIONS}/{advance['id']}", headers=headers).json()
+    assert Decimal(fetched["repayment_excess"]) == Decimal("5")
+    assert fetched["awaiting_credit"] is False
+
+    # A second advance finds the credit closed.
+    late = _advance(client, headers, cash, amount="10.00", on="2026-10-02").json()
+    refused = client.patch(
+        f"{TRANSACTIONS}/{dinner['id']}", json={"settle_advances": [late["id"]]},
+        headers=headers,
+    )
+    assert refused.status_code == 422
+
+
+def test_imported_income_marked_as_advance_then_linked_from_its_side(
+    client: TestClient, headers: dict, card: dict, cash: dict, restaurants: dict
+) -> None:
+    imported = _post(
+        client, headers, account_id=cash["id"], amount="50.00", currency="EUR",
+        date="2026-10-01", type="income",
+    ).json()
+    url = f"{TRANSACTIONS}/{imported['id']}"
+
+    marked = client.patch(url, json={"awaiting_credit": True}, headers=headers)
+    assert marked.status_code == 200, marked.text
+    assert _category_name(client, headers, marked.json()["category_id"]) == "Rimborsi"
+    unmarked = client.patch(url, json={"awaiting_credit": False}, headers=headers)
+    assert _category_name(client, headers, unmarked.json()["category_id"]) == "Varie"
+
+    client.patch(url, json={"awaiting_credit": True}, headers=headers)
+    dinner = _dinner(client, headers, card, restaurants)
+    # Linked from the advance itself, to an expense dated after it.
+    linked = client.patch(
+        url, json={"repays": [{"expense_id": dinner["id"], "amount": "50.00"}]}, headers=headers
+    )
+    assert linked.status_code == 200, linked.text
+    assert linked.json()["awaiting_credit"] is False
+    assert len(linked.json()["repays"]) == 1
+    # A repayment can't be marked as an advance again: it has its credit.
+    again = client.patch(url, json={"awaiting_credit": True}, headers=headers)
+    assert again.status_code == 422
+
+
+def test_advance_rules(
+    client: TestClient, headers: dict, card: dict, cash: dict, restaurants: dict
+) -> None:
+    dinner = _dinner(client, headers, card, restaurants)
+    plain = _post(
+        client, headers, account_id=cash["id"], amount="20.00", currency="EUR",
+        date="2026-10-01", type="income",
+    ).json()
+
+    # Only an income, and not one that already repays a credit.
+    as_expense = _post(
+        client, headers, account_id=card["id"], amount="-20.00", currency="EUR",
+        date="2026-10-01", type="expense", awaiting_credit=True,
+    )
+    assert as_expense.status_code == 422
+    with_credit = _post(
+        client, headers, account_id=cash["id"], amount="20.00", currency="EUR",
+        date="2026-10-01", type="income", awaiting_credit=True,
+        repays_transaction_id=dinner["id"],
+    )
+    assert with_credit.status_code == 422
+    # Advances settle only an expense fronted for others, and only advances.
+    own = _post(
+        client, headers, account_id=card["id"], amount="-20.00", currency="EUR",
+        date="2026-10-02", type="expense", settle_advances=[plain["id"]],
+    )
+    assert own.status_code == 422
+    not_an_advance = client.patch(
+        f"{TRANSACTIONS}/{dinner['id']}", json={"settle_advances": [plain["id"]]},
+        headers=headers,
+    )
+    assert not_an_advance.status_code == 422

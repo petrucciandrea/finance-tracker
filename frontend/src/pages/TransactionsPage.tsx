@@ -20,7 +20,7 @@ import { useAllTransactions, useDeleteTransaction, useTransactionsList } from '@
 import { apiErrorMessage } from '@/lib/apiError'
 import { categoryPath, indexById, isMiscCategory, NECESSITY_LABELS, transactionNecessity } from '@/lib/categories'
 import { formatAmount, formatDayHeader } from '@/lib/format'
-import { accountLabel, amountKind, repaysOf, totals } from '@/lib/transactions'
+import { accountLabel, amountKind, isAdvance, repaysOf, totals } from '@/lib/transactions'
 import {
   PAGE_SIZES,
   PERIOD_LABELS,
@@ -140,6 +140,13 @@ function CreditOnlyBadge({ t }: { t: Transaction }) {
     return (
       <span title="Credito chiuso senza contanti: la tua quota è una spesa, il rimborso la compensa. Si eliminano insieme" className="rounded bg-card-2 px-1.5 py-px text-[10px] font-extrabold tracking-[0.04em] text-ink-3">
         COMPENSAZIONE
+      </span>
+    )
+  }
+  if (isAdvance(t)) {
+    return (
+      <span title="Soldi ricevuti per una spesa che farai per altri: non è un'entrata. Collegali alla spesa quando la registri" className={`${BADGE} tracking-[0.04em]`}>
+        ANTICIPO
       </span>
     )
   }

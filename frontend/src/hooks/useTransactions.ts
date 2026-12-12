@@ -47,6 +47,14 @@ export function useOpenCredits(enabled = true) {
   })
 }
 
+export function useAdvances(enabled = true) {
+  return useQuery({
+    queryKey: [...TRANSACTIONS_KEY, 'advances'],
+    queryFn: transactionsApi.listAdvances,
+    enabled,
+  })
+}
+
 export function useTransactionsList(params: TransactionListParams, enabled = true) {
   return useQuery({
     queryKey: [...TRANSACTIONS_KEY, 'list', params],

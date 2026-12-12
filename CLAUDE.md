@@ -96,10 +96,18 @@ make test          # migrate test DB, then run pytest
 make test-reset-db # wipe + recreate the test DB (use when it gets inconsistent)
 make migrate       # alembic upgrade head (dev DB)
 make lint          # ruff + mypy
+make lint-frontend # eslint + tsc
+make check         # everything CI checks: both lints, the tests, the frontend build
+make hooks         # once per clone: lint + lint-frontend before every git push
 make shell-db      # psql into the dev DB
 ```
 
 Never run `pytest` directly — `make test` applies migrations to `db_test` first, which the bare command skips.
+
+Run `make check` before pushing code: CI runs the same steps and stops at the first lint
+error, before the tests. Tests passing doesn't mean lint does (a test file over 100 columns
+once turned a PR red). The pre-push hook covers the lint half; skip it once with
+`git push --no-verify`.
 
 ## Design decisions (and why)
 

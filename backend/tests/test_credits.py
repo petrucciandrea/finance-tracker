@@ -202,7 +202,7 @@ def test_repayment_moves_cash_but_is_not_income_and_not_spend(
 
     assert response.status_code == 201, response.text
     repayment = response.json()
-    assert repayment["repays_transaction_id"] == expense["id"]
+    assert [link["expense_id"] for link in repayment["repays"]] == [expense["id"]]
     # Nobody categorizes the friends paying back: it files itself under "Rimborsi".
     assert _category_name(client, headers, repayment["category_id"]) == "Rimborsi"
 
@@ -598,7 +598,7 @@ def test_offset_closes_the_credit_without_cash_or_income(
     assert spend["category_id"] == restaurants["id"]
     assert spend["necessity_level_override"] == "useful"
     assert (repayment["type"], Decimal(repayment["amount"])) == ("income", Decimal("75"))
-    assert repayment["repays_transaction_id"] == expense["id"]
+    assert [link["expense_id"] for link in repayment["repays"]] == [expense["id"]]
     assert _category_name(client, headers, repayment["category_id"]) == "Rimborsi"
     assert spend["offset_transaction_id"] == repayment["id"]
     assert repayment["offset_transaction_id"] == spend["id"]
@@ -718,3 +718,439 @@ def test_offset_legs_are_deleted_together_and_keep_amount_and_date(
     reopened = client.get(f"{TRANSACTIONS}/open-credits", headers=headers).json()
     assert [t["id"] for t in reopened] == [expense["id"]]
     assert Decimal(reopened[0]["repaid_amount"]) == 0
+
+
+# ---------------------------------------------------------------------------
+# Inexact repayments: a little more (excess = income) or a little less
+# (the rest written off as the user's own spend)
+# ---------------------------------------------------------------------------
+
+def _balances(client: TestClient, headers: dict) -> dict[str, Decimal]:
+    return {
+        a["account_name"]: Decimal(a["balance"])
+        for a in client.get(NET_WORTH, headers=headers).json()["accounts"]
+    }
+
+
+def test_excess_closes_the_credit_and_counts_only_the_excess_as_income(
+    client: TestClient,
+    headers: dict,
+    registered_user: dict,
+    db_session: Session,
+    card: dict,
+    cash: dict,
+    restaurants: dict,
+) -> None:
+    today = date.today().isoformat()
+    expense = _dinner(client, headers, card, restaurants, on=today)
+    gifts = client.post(
+        "/api/v1/categories", json={"name": "Regali", "type": "income"}, headers=headers
+    ).json()
+
+    response = _post(
+        client,
+        headers,
+        account_id=cash["id"],
+        category_id=gifts["id"],
+        amount="80.00",
+        currency="EUR",
+        date=today,
+        type="income",
+        repays_transaction_id=expense["id"],
+        repayment_excess="5.00",
+    )
+
+    assert response.status_code == 201, response.text
+    assert Decimal(response.json()["repayment_excess"]) == Decimal("5")
+    # One row: the whole 80 that arrived.
+    assert _balances(client, headers)["Contanti"] == Decimal("80")
+    fetched = client.get(f"{TRANSACTIONS}/{expense['id']}", headers=headers).json()
+    assert Decimal(fetched["repaid_amount"]) == Decimal("75")
+    assert client.get(f"{TRANSACTIONS}/open-credits", headers=headers).json() == []
+    assert Decimal(client.get(NET_WORTH, headers=headers).json()["total_credits_value"]) == 0
+
+    # Only the 5 above the credit is income, in the summary and in the plan's base.
+    month = date.today().replace(day=1)
+    items = _summary(client, headers, group_by=["category"], date_from=month.isoformat())
+    by_category = {i["category_name"]: Decimal(i["total_amount_base_currency"]) for i in items}
+    assert by_category == {"Ristoranti": Decimal("-25.00"), "Regali": Decimal("5.00")}
+    user = db_session.query(User).filter_by(email=registered_user["email"]).one()
+    assert income_total(
+        db_session, user, date_from=month, date_to=date.today()
+    ) == Decimal("5")
+
+
+def test_excess_counts_at_the_repayment_rate(
+    client: TestClient,
+    headers: dict,
+    card: dict,
+    restaurants: dict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    usd = client.post(
+        "/api/v1/accounts",
+        json={"name": "USD", "type": "checking", "currency": "USD"},
+        headers=headers,
+    ).json()
+    gifts = client.post(
+        "/api/v1/categories", json={"name": "Regali", "type": "income"}, headers=headers
+    ).json()
+    monkeypatch.setattr(
+        "app.routers.transactions.get_rate",
+        lambda db, from_currency, to_currency, on_date: (
+            Decimal("1") if from_currency == to_currency
+            else Decimal("0.9") if on_date == date(2026, 10, 10)
+            else Decimal("0.8")
+        ),
+    )
+    expense = _post(
+        client, headers, account_id=usd["id"], category_id=restaurants["id"],
+        amount="-100", currency="USD", date="2026-10-10", type="expense", lent_amount="50",
+    ).json()
+    response = _post(
+        client, headers, account_id=usd["id"], category_id=gifts["id"], amount="60",
+        currency="USD", date="2026-11-03", type="income",
+        repays_transaction_id=expense["id"], repayment_excess="10",
+    )
+    assert response.status_code == 201, response.text
+
+    items = _summary(client, headers, group_by=["category"], date_from="2026-11-01")
+    assert [(i["category_name"], Decimal(i["total_amount_base_currency"])) for i in items] == [
+        ("Regali", Decimal("8.00"))
+    ]
+
+
+def test_excess_must_close_the_credit_exactly_and_needs_a_repayment(
+    client: TestClient, headers: dict, card: dict, cash: dict, restaurants: dict
+) -> None:
+    expense = _dinner(client, headers, card, restaurants)
+
+    # 80 - 10 = 70 leaves 5 open: that 10 isn't above the credit.
+    short = _post(
+        client, headers, account_id=cash["id"], amount="80.00", currency="EUR",
+        date="2026-11-02", type="income", repays_transaction_id=expense["id"],
+        repayment_excess="10.00",
+    )
+    assert short.status_code == 422
+    # Over the credit without saying so is still refused.
+    assert _repay(client, headers, cash, expense, amount="80.00").status_code == 422
+    plain = _post(
+        client, headers, account_id=cash["id"], amount="80.00", currency="EUR",
+        date="2026-11-02", type="income", repayment_excess="5.00",
+    )
+    assert plain.status_code == 422
+    both = _post(
+        client, headers, account_id=cash["id"], amount="80.00", currency="EUR",
+        date="2026-11-02", type="income", repays_transaction_id=expense["id"],
+        repayment_excess="5.00", close_credit_shortfall=True,
+    )
+    assert both.status_code == 422
+
+
+def test_excess_blocks_reopening_the_credit_and_goes_with_the_link(
+    client: TestClient, headers: dict, card: dict, cash: dict, restaurants: dict
+) -> None:
+    expense = _dinner(client, headers, card, restaurants)
+    repayment = _post(
+        client, headers, account_id=cash["id"], amount="76.50", currency="EUR",
+        date="2026-11-02", type="income", repays_transaction_id=expense["id"],
+        repayment_excess="1.50",
+    ).json()
+
+    raised = client.patch(
+        f"{TRANSACTIONS}/{expense['id']}", json={"lent_amount": "80.00"}, headers=headers
+    )
+    assert raised.status_code == 409
+
+    unlinked = client.patch(
+        f"{TRANSACTIONS}/{repayment['id']}",
+        json={"repays_transaction_id": None},
+        headers=headers,
+    )
+    assert unlinked.status_code == 200, unlinked.text
+    assert unlinked.json()["repayment_excess"] is None
+    assert unlinked.json()["repays"] == []
+
+
+def test_excess_can_be_set_when_linking_an_imported_income(
+    client: TestClient, headers: dict, card: dict, cash: dict, restaurants: dict
+) -> None:
+    expense = _dinner(client, headers, card, restaurants)
+    imported = _post(
+        client, headers, account_id=cash["id"], amount="80.00", currency="EUR",
+        date="2026-11-02", type="income",
+    ).json()
+
+    linked = client.patch(
+        f"{TRANSACTIONS}/{imported['id']}",
+        json={"repays_transaction_id": expense["id"], "repayment_excess": "5.00"},
+        headers=headers,
+    )
+
+    assert linked.status_code == 200, linked.text
+    assert Decimal(linked.json()["amount"]) == Decimal("80")
+    fetched = client.get(f"{TRANSACTIONS}/{expense['id']}", headers=headers).json()
+    assert Decimal(fetched["repaid_amount"]) == Decimal("75")
+
+
+def test_shortfall_is_written_off_as_own_spend_in_the_month_of_the_repayment(
+    client: TestClient, headers: dict, card: dict, cash: dict, restaurants: dict
+) -> None:
+    expense = _dinner(client, headers, card, restaurants)
+    groceries = client.post(
+        "/api/v1/categories", json={"name": "Spesa", "type": "expense"}, headers=headers
+    ).json()
+
+    response = _post(
+        client, headers, account_id=cash["id"], amount="72.00", currency="EUR",
+        date="2026-11-02", type="income", repays_transaction_id=expense["id"],
+        close_credit_shortfall=True, shortfall_category_id=groceries["id"],
+    )
+
+    assert response.status_code == 201, response.text
+    # The cash is what arrived; the write-off pair cancels out.
+    assert _balances(client, headers)["Contanti"] == Decimal("72")
+    fetched = client.get(f"{TRANSACTIONS}/{expense['id']}", headers=headers).json()
+    assert Decimal(fetched["repaid_amount"]) == Decimal("75")
+    assert client.get(f"{TRANSACTIONS}/open-credits", headers=headers).json() == []
+
+    # October keeps its 25; November gains the 3 the friends didn't pay.
+    october = _summary(client, headers, date_from="2026-10-01", date_to="2026-10-31")
+    assert Decimal(october[0]["total_amount_base_currency"]) == Decimal("-25.00")
+    november = _summary(
+        client, headers, group_by=["category"], date_from="2026-11-01", date_to="2026-11-30"
+    )
+    assert [(i["category_name"], Decimal(i["total_amount_base_currency"])) for i in november] == [
+        ("Spesa", Decimal("-3.00"))
+    ]
+
+
+def test_shortfall_on_a_linked_import_and_nothing_open_is_a_no_op(
+    client: TestClient, headers: dict, card: dict, cash: dict, restaurants: dict
+) -> None:
+    expense = _dinner(client, headers, card, restaurants)
+    imported = _post(
+        client, headers, account_id=cash["id"], amount="70.00", currency="EUR",
+        date="2026-11-02", type="income",
+    ).json()
+
+    linked = client.patch(
+        f"{TRANSACTIONS}/{imported['id']}",
+        json={"repays_transaction_id": expense["id"], "close_credit_shortfall": True},
+        headers=headers,
+    )
+
+    assert linked.status_code == 200, linked.text
+    fetched = client.get(f"{TRANSACTIONS}/{expense['id']}", headers=headers).json()
+    assert Decimal(fetched["repaid_amount"]) == Decimal("75")
+    # Without a category the 5 goes to the credit's own category (the dinner's).
+    november = _summary(
+        client, headers, group_by=["category"], date_from="2026-11-01", date_to="2026-11-30"
+    )
+    assert [(i["category_name"], Decimal(i["total_amount_base_currency"])) for i in november] == [
+        ("Ristoranti", Decimal("-5.00"))
+    ]
+
+    # A second write-off on a closed credit writes nothing.
+    other = _dinner(client, headers, card, restaurants, on="2026-10-11")
+    exact = _post(
+        client, headers, account_id=cash["id"], amount="75.00", currency="EUR",
+        date="2026-11-03", type="income", repays_transaction_id=other["id"],
+        close_credit_shortfall=True,
+    )
+    assert exact.status_code == 201, exact.text
+    listed = client.get(
+        TRANSACTIONS, params={"date_from": "2026-11-03", "date_to": "2026-11-03"}, headers=headers
+    ).json()
+    assert listed["meta"]["total_items"] == 1
+
+
+# ---------------------------------------------------------------------------
+# One repayment, several credits
+# ---------------------------------------------------------------------------
+
+def _two_credits(
+    client: TestClient, headers: dict, card: dict, category: dict
+) -> tuple[dict, dict]:
+    """The usual dinner (75 fronted) and, two days later, a taxi (30 of 40 fronted)."""
+    dinner = _dinner(client, headers, card, category)
+    taxi = _dinner(
+        client, headers, card, category, amount="-40.00", lent="30.00", on="2026-10-12"
+    )
+    return dinner, taxi
+
+
+def _repay_many(
+    client: TestClient, headers: dict, account: dict, amount: str, links: list[tuple[dict, str]],
+    **extra,
+):
+    return _post(
+        client, headers, account_id=account["id"], amount=amount, currency="EUR",
+        date="2026-11-02", type="income", description="Bonifico da Marco",
+        repays=[{"expense_id": e["id"], "amount": a} for e, a in links], **extra,
+    )
+
+
+def test_one_repayment_closes_several_credits_on_one_row(
+    client: TestClient, headers: dict, card: dict, cash: dict, restaurants: dict
+) -> None:
+    dinner, taxi = _two_credits(client, headers, card, restaurants)
+
+    response = _repay_many(client, headers, cash, "105.00", [(taxi, "30.00"), (dinner, "75.00")])
+
+    assert response.status_code == 201, response.text
+    repayment = response.json()
+    # Oldest credit first, whatever order they were sent in.
+    assert [(link["expense_id"], Decimal(link["amount"])) for link in repayment["repays"]] == [
+        (dinner["id"], Decimal("75")),
+        (taxi["id"], Decimal("30")),
+    ]
+    assert repayment["repayment_excess"] is None
+    assert _category_name(client, headers, repayment["category_id"]) == "Rimborsi"
+    # One row, the whole bank movement.
+    assert _balances(client, headers)["Contanti"] == Decimal("105")
+    for expense in (dinner, taxi):
+        fetched = client.get(f"{TRANSACTIONS}/{expense['id']}", headers=headers).json()
+        assert Decimal(fetched["repaid_amount"]) == Decimal(expense["lent_amount"])
+    assert client.get(f"{TRANSACTIONS}/open-credits", headers=headers).json() == []
+    assert Decimal(client.get(NET_WORTH, headers=headers).json()["total_credits_value"]) == 0
+    # Not income: November's summary is empty.
+    assert _summary(client, headers, date_from="2026-11-01", date_to="2026-11-30") == []
+
+
+def test_several_credits_excess_counts_only_when_every_credit_closes(
+    client: TestClient, headers: dict, card: dict, cash: dict, restaurants: dict
+) -> None:
+    dinner, taxi = _two_credits(client, headers, card, restaurants)
+
+    # 110 against 75 + 30: the 5 above is income.
+    response = _repay_many(client, headers, cash, "110.00", [(dinner, "75.00"), (taxi, "30.00")])
+    assert response.status_code == 201, response.text
+    assert Decimal(response.json()["repayment_excess"]) == Decimal("5")
+    november = _summary(client, headers, date_from="2026-11-01", date_to="2026-11-30")
+    assert Decimal(november[0]["total_amount_base_currency"]) == Decimal("5")
+
+
+def test_several_credits_rules(
+    client: TestClient, headers: dict, card: dict, cash: dict, restaurants: dict
+) -> None:
+    dinner, taxi = _two_credits(client, headers, card, restaurants)
+
+    cases = [
+        # Money above the links while a credit stays partly open.
+        ("110.00", [(dinner, "70.00"), (taxi, "30.00")], {}),
+        # Links above the amount.
+        ("90.00", [(dinner, "75.00"), (taxi, "30.00")], {}),
+        # A link above its credit.
+        ("106.00", [(dinner, "76.00"), (taxi, "30.00")], {}),
+        # The same credit twice.
+        ("80.00", [(dinner, "40.00"), (dinner, "40.00")], {}),
+        # The excess is derived, never sent alongside a split.
+        ("110.00", [(dinner, "75.00"), (taxi, "30.00")], {"repayment_excess": "5.00"}),
+        ("105.00", [(dinner, "75.00")], {"repays_transaction_id": taxi["id"]}),
+        # Over and under at once.
+        ("110.00", [(dinner, "75.00"), (taxi, "30.00")], {"close_credit_shortfall": True}),
+    ]
+    for amount, links, extra in cases:
+        response = _repay_many(client, headers, cash, amount, links, **extra)
+        assert response.status_code == 422, (amount, extra, response.text)
+
+    usd = client.post(
+        "/api/v1/accounts", json={"name": "USD", "type": "checking", "currency": "USD"},
+        headers=headers,
+    ).json()
+    response = _post(
+        client, headers, account_id=usd["id"], amount="105.00", currency="USD",
+        date="2026-11-02", type="income",
+        repays=[
+            {"expense_id": dinner["id"], "amount": "75.00"},
+            {"expense_id": taxi["id"], "amount": "30.00"},
+        ],
+    )
+    assert response.status_code == 422
+
+
+def test_several_credits_shortfall_writes_off_each_in_its_category(
+    client: TestClient, headers: dict, card: dict, cash: dict, restaurants: dict
+) -> None:
+    taxis = client.post(
+        "/api/v1/categories", json={"name": "Taxi", "type": "expense"}, headers=headers
+    ).json()
+    dinner = _dinner(client, headers, card, restaurants)
+    taxi = _dinner(client, headers, card, taxis, amount="-40.00", lent="30.00", on="2026-10-12")
+
+    # 95 in all: 70 to the dinner, 25 to the taxi, and the user calls it even.
+    response = _repay_many(
+        client, headers, cash, "95.00", [(dinner, "70.00"), (taxi, "25.00")],
+        close_credit_shortfall=True,
+    )
+
+    assert response.status_code == 201, response.text
+    assert _balances(client, headers)["Contanti"] == Decimal("95")
+    assert client.get(f"{TRANSACTIONS}/open-credits", headers=headers).json() == []
+    november = _summary(
+        client, headers, group_by=["category"], date_from="2026-11-01", date_to="2026-11-30"
+    )
+    assert sorted(
+        (i["category_name"], Decimal(i["total_amount_base_currency"])) for i in november
+    ) == [("Ristoranti", Decimal("-5.00")), ("Taxi", Decimal("-5.00"))]
+
+
+def test_imported_income_split_over_several_credits_and_back(
+    client: TestClient, headers: dict, card: dict, cash: dict, restaurants: dict
+) -> None:
+    dinner, taxi = _two_credits(client, headers, card, restaurants)
+    imported = _post(
+        client, headers, account_id=cash["id"], amount="110.00", currency="EUR",
+        date="2026-11-02", type="income",
+    ).json()
+    url = f"{TRANSACTIONS}/{imported['id']}"
+    split = [
+        {"expense_id": dinner["id"], "amount": "75.00"},
+        {"expense_id": taxi["id"], "amount": "30.00"},
+    ]
+
+    linked = client.patch(url, json={"repays": split}, headers=headers)
+    assert linked.status_code == 200, linked.text
+    assert len(linked.json()["repays"]) == 2
+    assert Decimal(linked.json()["repayment_excess"]) == Decimal("5")
+    assert _category_name(client, headers, linked.json()["category_id"]) == "Rimborsi"
+
+    # Several credits: the excess follows the amount, the split stays...
+    raised = client.patch(url, json={"amount": "112.00"}, headers=headers)
+    assert raised.status_code == 200, raised.text
+    assert Decimal(raised.json()["repayment_excess"]) == Decimal("7")
+    # ...so it can't drop below the split, nor take an excess of its own.
+    assert client.patch(url, json={"amount": "100.00"}, headers=headers).status_code == 422
+    assert (
+        client.patch(url, json={"repayment_excess": "2.00"}, headers=headers).status_code == 422
+    )
+    # The expenses can't move after it or be deleted while it closes them.
+    moved = client.patch(
+        f"{TRANSACTIONS}/{taxi['id']}", json={"date": "2026-11-05"}, headers=headers
+    )
+    assert moved.status_code == 409
+    assert client.delete(f"{TRANSACTIONS}/{dinner['id']}", headers=headers).status_code == 409
+
+    unlinked = client.patch(url, json={"repays": []}, headers=headers)
+    assert unlinked.status_code == 200, unlinked.text
+    assert unlinked.json()["repays"] == []
+    assert unlinked.json()["repayment_excess"] is None
+    assert _category_name(client, headers, unlinked.json()["category_id"]) == "Varie"
+    assert len(client.get(f"{TRANSACTIONS}/open-credits", headers=headers).json()) == 2
+
+
+def test_deleting_a_repayment_of_several_credits_reopens_them_all(
+    client: TestClient, headers: dict, card: dict, cash: dict, restaurants: dict
+) -> None:
+    dinner, taxi = _two_credits(client, headers, card, restaurants)
+    repayment = _repay_many(
+        client, headers, cash, "105.00", [(dinner, "75.00"), (taxi, "30.00")]
+    ).json()
+
+    assert client.delete(f"{TRANSACTIONS}/{repayment['id']}", headers=headers).status_code == 204
+
+    assert len(client.get(f"{TRANSACTIONS}/open-credits", headers=headers).json()) == 2
+    assert Decimal(client.get(NET_WORTH, headers=headers).json()["total_credits_value"]) == 105
+    # Nothing closes them any more, so the expenses can go.
+    assert client.delete(f"{TRANSACTIONS}/{dinner['id']}", headers=headers).status_code == 204

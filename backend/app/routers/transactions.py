@@ -6,6 +6,7 @@ currency conversion.
 
 import math
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -45,7 +46,8 @@ from app.schemas import (
 )
 from app.services import credits as credits_service
 from app.services import csv_import as csv_import_service
-from app.services.credits import net_expense_base
+from app.services import refunds as refunds_service
+from app.services.credits import counts_as_income, income_counted_base, net_expense_base
 from app.services.exchange_rates import ExchangeRateUnavailable, get_rate
 from app.services.ownership import (
     REFUNDS_CATEGORY_NAME,
@@ -75,24 +77,79 @@ def _validate_necessity_override(transaction_type: str, override: object) -> Non
         )
 
 
-def _validate_credit_fields(
-    transaction_type: str, lent_amount: object, repays_transaction_id: object
-) -> None:
+LinkList = list[tuple[UUID, Decimal]]
+
+
+def _unprocessable(detail: str) -> HTTPException:
+    return HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=detail)
+
+
+def _validate_credit_fields(transaction_type: str, lent_amount: object, repays: bool) -> None:
     """
     `lent_amount` is the share of a spend fronted for others, so it only means
-    something on an expense; `repays_transaction_id` is somebody paying it back,
-    so it only means something on an income. Same reasoning, and same 422, as
-    the necessity override.
+    something on an expense; a repayment is somebody paying it back, so it only
+    means something on an income. Same reasoning, and same 422, as the
+    necessity override.
     """
     if lent_amount is not None and transaction_type != "expense":
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="lent_amount can only be set on expense transactions",
+        raise _unprocessable("lent_amount can only be set on expense transactions")
+    if repays and transaction_type != "income":
+        raise _unprocessable("Only an income can repay a credit")
+
+
+def _shorthand_links(expense_id: UUID, amount: Decimal, excess: Decimal | None) -> LinkList:
+    """`repays_transaction_id` + `repayment_excess`: one credit, closed by the rest."""
+    if excess is not None and not Decimal("0") < excess < amount:
+        raise _unprocessable("The excess must be positive and smaller than the repayment")
+    return [(expense_id, amount - (excess or Decimal("0")))]
+
+
+def _links_from_list(repays: list[dict[str, Any]] | None, excess_given: bool) -> LinkList:
+    # With an explicit split the excess is whatever the links leave of the
+    # amount: accepting it as well would give two answers to one question.
+    if excess_given:
+        raise _unprocessable(
+            "With `repays`, the excess is what the credits leave of the amount — "
+            "don't send repayment_excess"
         )
-    if repays_transaction_id is not None and transaction_type != "income":
+    return [(link["expense_id"], link["amount"]) for link in repays or []]
+
+
+def _validate_repayment_extras(is_repayment: bool, excess: object, close_shortfall: object) -> None:
+    """
+    An excess and a write-off of the shortfall only mean something on a
+    repayment, and never together: one is "more than the credits", the other
+    "less than them".
+    """
+    if (excess is not None or close_shortfall) and not is_repayment:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="repays_transaction_id can only be set on income transactions",
+            detail="repayment_excess and close_credit_shortfall need a repayment",
+        )
+    if excess is not None and close_shortfall:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="A repayment cannot both exceed its credit and fall short of it",
+        )
+
+
+def _validate_refund_fields(
+    transaction_type: str, amount: Any, lent_amount: object, repays: bool
+) -> None:
+    """
+    A return is an expense with a positive amount (see services/refunds.py), and
+    the user's own money coming back: it can't front anything for others nor
+    repay a credit. 422 here rather than the CHECK's 500.
+    """
+    if transaction_type != "expense" or amount is None or amount <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="A return is an expense with a positive amount",
+        )
+    if lent_amount is not None or repays:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="A return cannot front money for others or repay a credit",
         )
 
 
@@ -231,6 +288,8 @@ def _soft_delete_with_counterpart(db: Session, transaction: Transaction) -> None
 
     for leg in legs:
         leg.deleted_at = now
+        # Its links go with it, so retention can purge the pair together.
+        credits_service.retire_links(db, leg.id)
 
     allocations = (
         db.query(SavingsAllocation)
@@ -244,25 +303,74 @@ def _soft_delete_with_counterpart(db: Session, transaction: Transaction) -> None
         allocation.deleted_at = now
 
 
+def _resolve_links(
+    transaction: Transaction,
+    update_data: dict[str, Any],
+    requested: dict[str, Any],
+    current: LinkList,
+) -> LinkList | None:
+    """
+    The links a PATCH leaves the repayment with, or None when it touches
+    nothing they depend on. `requested` holds `repays` / `repays_transaction_id`
+    when sent; [] means "not a repayment any more".
+    """
+    amount = update_data.get("amount", transaction.amount)
+    if "repays" in requested:
+        return _links_from_list(requested["repays"], "repayment_excess" in update_data)
+    if "repays_transaction_id" in requested:
+        target = requested["repays_transaction_id"]
+        if target is None:
+            return []
+        excess = update_data.get("repayment_excess", transaction.repayment_excess)
+        return _shorthand_links(target, amount, excess)
+    if not current:
+        return None
+    if set(update_data) & {"amount", "repayment_excess"}:
+        if len(current) == 1:
+            # One credit: it keeps closing everything but the excess, as before
+            # the edit.
+            excess = update_data.get("repayment_excess", transaction.repayment_excess)
+            return _shorthand_links(current[0][0], amount, excess)
+        if "repayment_excess" in update_data:
+            raise _unprocessable(
+                "This repayment closes several credits: change its split with `repays`"
+            )
+        # Several credits: the split stays and the excess follows the amount.
+        return list(current)
+    if "date" in update_data:
+        return list(current)
+    return None
+
+
 def _apply_credit_rules(
-    db: Session, user: User, transaction: Transaction, update_data: dict[str, Any]
-) -> None:
+    db: Session,
+    user: User,
+    transaction: Transaction,
+    update_data: dict[str, Any],
+    *,
+    requested: dict[str, Any],
+    current: LinkList,
+) -> LinkList | None:
     """
     The PATCH side of services/credits.py: everything that keeps an expense
-    and the repayments pointing at it consistent. Mutates `update_data` only to
-    move an income's category when it becomes a repayment ("Rimborsi") or stops
+    and the repayments pointing at it consistent. Returns the repayment's new
+    links when they change (applied by the caller once the row is updated).
+    Mutates `update_data`: `repayment_excess` follows the links, and the
+    category moves when an income becomes a repayment ("Rimborsi") or stops
     being one ("Varie").
     """
+    if "repays" in requested and "repays_transaction_id" in requested:
+        raise _unprocessable("Send either repays or repays_transaction_id, not both")
     _validate_credit_fields(
         transaction.type,
         update_data.get("lent_amount"),
-        update_data.get("repays_transaction_id"),
+        bool(requested.get("repays") or requested.get("repays_transaction_id")),
     )
 
-    if transaction.type == "expense" and not set(update_data) & {"amount", "lent_amount", "date"}:
-        return
-
     if transaction.type == "expense":
+        _validate_repayment_extras(False, update_data.get("repayment_excess"), False)
+        if not set(update_data) & {"amount", "lent_amount", "date"}:
+            return None
         new_amount = update_data.get("amount", transaction.amount)
         new_lent = update_data.get("lent_amount", transaction.lent_amount)
         credits_service.ensure_expense_keeps_covering_repayments(
@@ -270,31 +378,46 @@ def _apply_credit_rules(
         )
         if "date" in update_data:
             credits_service.ensure_date_precedes_repayments(db, transaction, update_data["date"])
-        return
+        return None
 
     if transaction.type != "income":
-        return
+        _validate_repayment_extras(False, update_data.get("repayment_excess"), False)
+        return None
 
-    if transaction.offset_transaction_id is not None and "repays_transaction_id" in update_data:
+    if transaction.offset_transaction_id is not None and (
+        requested or "repayment_excess" in update_data
+    ):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="This repayment settles a credit in kind — delete it and its "
             "spend instead of pointing it elsewhere",
         )
 
-    repays = update_data.get("repays_transaction_id", transaction.repays_transaction_id)
-    if repays is None:
+    new_links = _resolve_links(transaction, update_data, requested, current)
+    _validate_repayment_extras(
+        bool(new_links if new_links is not None else current),
+        update_data.get("repayment_excess"),
+        False,
+    )
+    if new_links is None:
+        return None
+
+    if not new_links:
+        if not current:
+            return None  # "not a repayment" on a plain income: nothing to do
+        # The excess was the part above the credits: with none, it goes.
+        update_data["repayment_excess"] = None
         # Just released from a repayment: it is a plain income again, so it
         # leaves "Rimborsi" (which is kept out of the income base) for "Varie".
-        if "repays_transaction_id" in update_data and "category_id" not in update_data:
+        if "category_id" not in update_data:
             category = transaction.category
             if category is None or (
                 category.type == "income" and category.name == REFUNDS_CATEGORY_NAME
             ):
                 update_data["category_id"] = get_or_create_misc_category(db, user, "income").id
-        return
+        return []
 
-    if "repays_transaction_id" in update_data:
+    if not current:
         invoice = (
             db.query(Invoice)
             .filter(Invoice.transaction_id == transaction.id, Invoice.deleted_at.is_(None))
@@ -311,15 +434,114 @@ def _apply_credit_rules(
         if "category_id" not in update_data:
             update_data["category_id"] = get_or_create_refunds_category(db, user).id
 
-    if set(update_data) & {"repays_transaction_id", "amount", "date"}:
-        credits_service.validate_repayment(
+    update_data["repayment_excess"] = credits_service.validate_repayment_links(
+        db,
+        user,
+        links=new_links,
+        amount=update_data.get("amount", transaction.amount),
+        currency=transaction.currency,
+        on_date=update_data.get("date", transaction.date),
+        exclude_id=transaction.id,
+    )
+    return None if new_links == current else new_links
+
+
+def _apply_refund_link(
+    db: Session,
+    user: User,
+    transaction: Transaction,
+    update_data: dict[str, Any],
+    *,
+    repays: bool,
+) -> None:
+    """
+    The PATCH side of services/refunds.py. Mutates `update_data`:
+
+    - Linking an income turns it into a return: a CSV import types every
+      positive row `income`, a refund from a shop included. The row becomes an
+      `expense` (amount, rate and date untouched: it stays positive) in the
+      refunded expense's category unless the same edit picks one.
+    - Unlinking a return turns it back into an income in "Varie": a positive
+      expense pointing at nothing would read as a spend reversal of nothing.
+
+    These are the only edits that change `type`; nothing else can, so the
+    category and necessity checks downstream read the type from `update_data`.
+    """
+    if "refunds_transaction_id" in update_data:
+        new_link = update_data["refunds_transaction_id"]
+        if new_link is not None and transaction.type == "income":
+            if repays or transaction.offset_transaction_id is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="This movement repays a credit — it cannot also be a return",
+                )
+            invoice = (
+                db.query(Invoice)
+                .filter(Invoice.transaction_id == transaction.id, Invoice.deleted_at.is_(None))
+                .first()
+            )
+            if invoice is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"This movement collects the invoice to «{invoice.client}» — "
+                    "it is not a return",
+                )
+            update_data["type"] = "expense"
+            expense = db.get(Transaction, new_link)
+            if "category_id" not in update_data:
+                default = (
+                    refunds_service.default_category_id(db, expense)
+                    if expense is not None
+                    else None
+                )
+                update_data["category_id"] = (
+                    default or get_or_create_misc_category(db, user, "expense").id
+                )
+            if "necessity_level_override" not in update_data and expense is not None:
+                update_data["necessity_level_override"] = expense.necessity_level_override
+        elif new_link is None and transaction.refunds_transaction_id is not None:
+            update_data["type"] = "income"
+            update_data["necessity_level_override"] = None
+            if "category_id" not in update_data or update_data["category_id"] is None:
+                update_data["category_id"] = get_or_create_misc_category(db, user, "income").id
+
+    target_type = update_data.get("type", transaction.type)
+    link = update_data.get("refunds_transaction_id", transaction.refunds_transaction_id)
+    new_amount = update_data.get("amount", transaction.amount)
+
+    if link is not None:
+        _validate_refund_fields(
+            target_type,
+            new_amount,
+            update_data.get("lent_amount", transaction.lent_amount),
+            repays,
+        )
+        if update_data.get("repayment_excess") is not None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="A return cannot carry a repayment excess",
+            )
+        if set(update_data) & {"refunds_transaction_id", "amount", "date"}:
+            refunds_service.validate_refund(
+                db,
+                user,
+                expense_id=link,
+                amount=new_amount,
+                currency=transaction.currency,
+                on_date=update_data.get("date", transaction.date),
+                exclude_id=transaction.id,
+            )
+    elif (
+        transaction.type == "expense"
+        and transaction.amount < 0
+        and set(update_data) & {"amount", "lent_amount", "date"}
+    ):
+        refunds_service.ensure_expense_keeps_covering_refunds(
             db,
-            user,
-            expense_id=repays,
-            amount=update_data.get("amount", transaction.amount),
-            currency=transaction.currency,
-            on_date=update_data.get("date", transaction.date),
-            exclude_id=transaction.id,
+            transaction,
+            new_amount=new_amount,
+            new_lent_amount=update_data.get("lent_amount", transaction.lent_amount),
+            new_date=update_data.get("date"),
         )
 
 
@@ -390,7 +612,21 @@ def create_transaction(
     account = get_owned_account(db, payload.account_id, current_user)
     ensure_account_open_on(account, payload.date)
     _validate_necessity_override(payload.type.value, payload.necessity_level_override)
-    _validate_credit_fields(payload.type.value, payload.lent_amount, payload.repays_transaction_id)
+    if payload.repays and payload.repays_transaction_id is not None:
+        raise _unprocessable("Send either repays or repays_transaction_id, not both")
+    links: LinkList = []
+    if payload.repays:
+        links = _links_from_list(
+            [link.model_dump() for link in payload.repays], payload.repayment_excess is not None
+        )
+    elif payload.repays_transaction_id is not None:
+        links = _shorthand_links(
+            payload.repays_transaction_id, payload.amount, payload.repayment_excess
+        )
+    _validate_credit_fields(payload.type.value, payload.lent_amount, bool(links))
+    _validate_repayment_extras(
+        bool(links), payload.repayment_excess, payload.close_credit_shortfall
+    )
     if payload.lent_amount is not None and payload.lent_amount > abs(payload.amount):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -398,20 +634,52 @@ def create_transaction(
         )
 
     category_id = payload.category_id
-    if payload.repays_transaction_id is not None:
-        credits_service.validate_repayment(
+    necessity_override = (
+        payload.necessity_level_override.value
+        if payload.necessity_level_override is not None
+        else None
+    )
+    description = payload.description
+    excess = None
+    if links:
+        excess = credits_service.validate_repayment_links(
             db,
             current_user,
-            expense_id=payload.repays_transaction_id,
+            links=links,
             amount=payload.amount,
             currency=payload.currency,
             on_date=payload.date,
         )
+        # The excess of an explicit split is derived: check the pairing again.
+        _validate_repayment_extras(True, excess, payload.close_credit_shortfall)
+    if payload.refunds_transaction_id is not None:
+        _validate_refund_fields(
+            payload.type.value,
+            payload.amount,
+            payload.lent_amount,
+            bool(links),
+        )
+        refunded = refunds_service.validate_refund(
+            db,
+            current_user,
+            expense_id=payload.refunds_transaction_id,
+            amount=payload.amount,
+            currency=payload.currency,
+            on_date=payload.date,
+        )
+        # A return nets where the spend was: same category and necessity,
+        # unless the user picked otherwise.
+        if not category_id:
+            category_id = refunds_service.default_category_id(db, refunded)
+        if necessity_override is None:
+            necessity_override = refunded.necessity_level_override
+        if not description:
+            description = f"Reso: {refunded.description or 'spesa'}"
     if category_id:
         category_id = get_owned_leaf_category(
             db, category_id, current_user, payload.type.value
         ).id
-    elif payload.repays_transaction_id is not None:
+    elif links:
         # Nobody categorizes the friends paying back a dinner: it goes to
         # "Rimborsi" on its own, the way an uncategorized income goes to "Varie".
         category_id = get_or_create_refunds_category(db, current_user).id
@@ -436,18 +704,22 @@ def create_transaction(
         amount_base_currency=payload.amount * rate,
         exchange_rate=rate,
         date=payload.date,
-        description=payload.description,
+        description=description,
         type=payload.type.value,
         source="manual",
-        necessity_level_override=(
-            payload.necessity_level_override.value
-            if payload.necessity_level_override is not None
-            else None
-        ),
+        necessity_level_override=necessity_override,
         lent_amount=payload.lent_amount,
-        repays_transaction_id=payload.repays_transaction_id,
+        repayment_excess=excess,
+        refunds_transaction_id=payload.refunds_transaction_id,
     )
     db.add(transaction)
+    if links:
+        credits_service.set_links(db, transaction, links)
+    if payload.close_credit_shortfall:
+        # Same commit: the repayment and the write-off of what it left open.
+        credits_service.close_shortfall(
+            db, current_user, transaction, category_id=payload.shortfall_category_id
+        )
     db.commit()
     db.refresh(transaction)
     credits_service.attach_repaid(db, [transaction])
@@ -555,6 +827,7 @@ def summary(
         func.sum(
             case(
                 (Transaction.type == "expense", net_expense_base()),
+                (Transaction.type == "income", income_counted_base()),
                 else_=Transaction.amount_base_currency,
             )
         ).label("total"),
@@ -583,8 +856,9 @@ def summary(
             # already applies with its own `type == "expense"` filter.
             Transaction.type != "transfer",
             # Somebody paying back money fronted for them moves cash but is
-            # neither income nor spend: the spend was netted when booked.
-            Transaction.repays_transaction_id.is_(None),
+            # neither income nor spend: the spend was netted when booked. Only
+            # what they paid above the credit is income.
+            counts_as_income(),
         )
     )
 
@@ -642,38 +916,70 @@ def update_transaction(
 ) -> Transaction:
     transaction = _get_owned_transaction(db, transaction_id, current_user)
     update_data = payload.model_dump(exclude_unset=True)
+    # Write-only: acted on after the edit, never stored.
+    close_shortfall = bool(update_data.pop("close_credit_shortfall", False))
+    shortfall_category_id = update_data.pop("shortfall_category_id", None)
+    # Not columns: the links live in their own table, applied after the row.
+    requested_links: dict[str, Any] = {
+        key: update_data.pop(key)
+        for key in ("repays", "repays_transaction_id")
+        if key in update_data
+    }
+    current_links = credits_service.links_of(db, [transaction.id]).get(transaction.id, [])
+    if "repays" in requested_links:
+        will_repay = bool(requested_links["repays"])
+    elif "repays_transaction_id" in requested_links:
+        will_repay = requested_links["repays_transaction_id"] is not None
+    else:
+        will_repay = bool(current_links)
     _reject_if_linked_to_asset_transaction(db, transaction.id, changed_fields=set(update_data))
     _reject_if_linked_to_flat_rate(db, transaction.id, changed_fields=set(update_data))
     _reject_amount_or_date_edit_on_a_linked_leg(transaction, set(update_data))
     if update_data.get("date") is not None:
         ensure_account_open_on(transaction.account, update_data["date"])
 
-    if "category_id" in update_data:
+    category_given = "category_id" in update_data
+    _apply_refund_link(
+        db,
+        current_user,
+        transaction,
+        update_data,
+        repays=bool(current_links) or bool(
+            requested_links.get("repays") or requested_links.get("repays_transaction_id")
+        ),
+    )
+    # Only a return link changes the type (see _apply_refund_link).
+    target_type = update_data.get("type", transaction.type)
+
+    if category_given:
         if update_data["category_id"] is None:
             # Explicitly clearing the category on an expense/income transaction
             # falls back to "Varie", same rule as creation — never leave one
             # uncategorized.
             # Clearing falls back to "Varie", or to "Rimborsi" for a repayment.
-            is_repayment = (
-                update_data.get("repays_transaction_id", transaction.repays_transaction_id)
-                is not None
-            )
-            if is_repayment:
+            if will_repay:
                 update_data["category_id"] = get_or_create_refunds_category(
                     db, current_user
                 ).id
-            elif transaction.type in ("expense", "income"):
-                misc_category = get_or_create_misc_category(db, current_user, transaction.type)
+            elif target_type in ("expense", "income"):
+                misc_category = get_or_create_misc_category(db, current_user, target_type)
                 update_data["category_id"] = misc_category.id
         else:
             update_data["category_id"] = get_owned_leaf_category(
-                db, update_data["category_id"], current_user, transaction.type
+                db, update_data["category_id"], current_user, target_type
             ).id
 
     if "necessity_level_override" in update_data:
-        _validate_necessity_override(transaction.type, update_data["necessity_level_override"])
+        _validate_necessity_override(target_type, update_data["necessity_level_override"])
 
-    _apply_credit_rules(db, current_user, transaction, update_data)
+    new_links = _apply_credit_rules(
+        db,
+        current_user,
+        transaction,
+        update_data,
+        requested=requested_links,
+        current=current_links,
+    )
 
     # If amount or date changes, the frozen conversion must be recomputed —
     # otherwise amount_base_currency would silently drift out of sync.
@@ -702,6 +1008,19 @@ def update_transaction(
         transaction.exchange_rate = rate
         transaction.amount_base_currency = transaction.amount * rate
 
+    if new_links is not None:
+        credits_service.set_links(db, transaction, new_links)
+
+    if close_shortfall:
+        _validate_repayment_extras(
+            bool(new_links if new_links is not None else current_links),
+            transaction.repayment_excess,
+            True,
+        )
+        credits_service.close_shortfall(
+            db, current_user, transaction, category_id=shortfall_category_id
+        )
+
     db.commit()
     db.refresh(transaction)
     credits_service.attach_repaid(db, [transaction])
@@ -724,6 +1043,13 @@ def delete_transaction(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="This expense has repayments — delete them first",
+        )
+    if transaction.type == "expense" and refunds_service.has_live_refunds(db, transaction.id):
+        # Same reason: a return pointing at nothing would read as a spend
+        # reversal with no spend.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This expense has returns — delete them first",
         )
     _soft_delete_with_counterpart(db, transaction)
     db.commit()

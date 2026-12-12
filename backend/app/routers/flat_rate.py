@@ -58,6 +58,7 @@ from app.schemas import FlatRateYear as FlatRateYearSchema
 from app.schemas import Invoice as InvoiceSchema
 from app.schemas import TaxPayment as TaxPaymentSchema
 from app.schemas import Transaction as TransactionSchema
+from app.services import credits as credits_service
 from app.services import flat_rate as service
 from app.services.exchange_rates import ExchangeRateUnavailable, get_rate
 from app.services.net_worth import compute_holding_positions
@@ -556,7 +557,7 @@ def _linkable_transaction(db: Session, user: User, transaction_id: UUID) -> Tran
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Transaction not found")
     if transaction.type != "income":
         raise _unprocessable("Only an income movement can collect an invoice")
-    if transaction.repays_transaction_id is not None:
+    if credits_service.has_links(db, transaction.id):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="This movement repays money fronted for others — it is not a client's payment",
@@ -620,7 +621,7 @@ def collection_candidates(
             Transaction.deleted_at.is_(None),
             Transaction.type == "income",
             # A repayment of money fronted for others isn't a client's payment.
-            Transaction.repays_transaction_id.is_(None),
+            ~credits_service.is_repayment(),
             Transaction.currency == service.CURRENCY,
             func.abs(Transaction.amount - total) <= _CANDIDATE_TOLERANCE,
             Transaction.date >= invoice.issue_date - before,

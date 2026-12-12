@@ -1,8 +1,19 @@
 import type { AmountKind } from '@/components/ui/Amount'
 import { toNumber } from '@/lib/format'
-import type { Account, Transaction } from '@/types'
+import type { Account, RepaymentLink, Transaction } from '@/types'
 
-export function amountKind(transaction: Pick<Transaction, 'type'>): AmountKind {
+// The credits a repayment closes. Read through here, never `tx.repays`
+// directly: Vercel publishes the frontend before Render has the backend that
+// sends the field, and in that window a missing list must read as "none"
+// rather than crash the page.
+export function repaysOf(tx: Pick<Transaction, 'repays'>): RepaymentLink[] {
+  return (tx.repays as RepaymentLink[] | undefined) ?? []
+}
+
+export function amountKind(transaction: Pick<Transaction, 'type' | 'amount'>): AmountKind {
+  // A return is an expense with a positive amount: money coming in. Shown as
+  // an expense it would get a forced minus and read as one more spend.
+  if (transaction.type === 'expense' && Number(transaction.amount) > 0) return 'income'
   return transaction.type
 }
 
@@ -69,9 +80,13 @@ export function totals(transactions: Transaction[]): TransactionTotals {
   for (const tx of transactions) {
     const value = toNumber(tx.amount_base_currency)
     if (tx.type !== 'transfer') t.cashNet += value
-    if (tx.type === 'income' && tx.repays_transaction_id) {
-      t.repaid += value
+    if (tx.type === 'income' && repaysOf(tx).length > 0) {
+      // Only the part that closes the credit is "repaid"; what the friend added
+      // on top is income (repayment_excess, at the row's own frozen rate).
+      const excess = toNumber(tx.repayment_excess) * toNumber(tx.exchange_rate)
+      t.repaid += value - excess
       t.repaidCount += 1
+      t.income += excess
     } else if (tx.type === 'income') {
       t.income += value
       t.incomeCount += 1

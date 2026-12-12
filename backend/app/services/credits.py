@@ -10,22 +10,31 @@ here so they can't drift apart:
 - What hasn't come back yet is a credit — an asset in net worth, never in cash
   (it doesn't extend the survival budget's runway or fund a waterfall rung).
 
-When the money arrives it is an `income` with `repays_transaction_id` pointing
-at the expense. It moves cash and closes the credit; it is not income, so every
-income aggregate leaves it out.
+When the money arrives it is an `income` with one `RepaymentLink` per credit it
+closes (a friend may pay back several dinners at once, in one bank movement,
+kept as one row). It moves cash and closes the credits; it is not income, so
+every income aggregate leaves it out.
+
+Repayments are rarely exact. One that is a little *over* the open credits keeps
+the whole bank movement on one row and records the part above them as
+`repayment_excess`: that part is income, the rest closes the credits. One that
+is *under* can close them anyway (`close_shortfall`): the missing part becomes
+the user's own spend through the same offset pair as a credit settled in kind.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from datetime import date as date_
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
 from fastapi import HTTPException, status
-from sqlalchemy import func
+from sqlalchemy import exists, func
 from sqlalchemy.orm import Session, aliased
 
-from app.models import Account, Transaction, User
+from app.models import Account, RepaymentLink, Transaction, User
 from app.services.exchange_rates import ExchangeRateUnavailable, get_rate
 from app.services.ownership import (
     ensure_account_open_on,
@@ -33,6 +42,9 @@ from app.services.ownership import (
     get_or_create_refunds_category,
     get_owned_leaf_category,
 )
+from app.services.refunds import default_category_id, refunded_by_expense
+
+Links = Sequence[tuple[UUID, Decimal]]
 
 
 def net_expense_base() -> Any:
@@ -53,38 +65,158 @@ def net_expense_base() -> Any:
     )
 
 
-def repaid_by_expense(db: Session, expense_ids: list[UUID]) -> dict[UUID, Decimal]:
-    """What live repayments have brought back so far, per expense."""
+def is_repayment(transaction: Any = Transaction) -> Any:
+    """SQL filter: the row closes at least one credit (has a live link)."""
+    return exists().where(
+        RepaymentLink.repayment_transaction_id == transaction.id,
+        RepaymentLink.deleted_at.is_(None),
+    )
+
+
+def income_counted_base() -> Any:
+    """
+    SQL expression: what an income row adds to income, in base currency. A
+    plain income counts in full; a repayment counts only its excess, at its own
+    frozen rate, so no live rate is read. The income side's counterpart of
+    `net_expense_base()`.
+
+    Always pair it with `counts_as_income()` in the filter: that is what keeps
+    repayments without an excess out. Only a repayment carries an excess, so
+    the CASE needs no link lookup of its own.
+    """
+    return func.coalesce(
+        Transaction.repayment_excess * Transaction.exchange_rate,
+        Transaction.amount_base_currency,
+    )
+
+
+def counts_as_income() -> Any:
+    """SQL filter: an income row that contributes something to income."""
+    return ~is_repayment() | Transaction.repayment_excess.isnot(None)
+
+
+def _live_links() -> tuple[Any, Any]:
+    """(repayment alias, filter) for queries over the links of live repayments."""
+    repayment = aliased(Transaction)
+    return repayment, (
+        (repayment.id == RepaymentLink.repayment_transaction_id),
+        RepaymentLink.deleted_at.is_(None),
+        repayment.deleted_at.is_(None),
+    )
+
+
+def repaid_by_expense(
+    db: Session, expense_ids: Sequence[UUID], *, exclude_repayment_id: UUID | None = None
+) -> dict[UUID, Decimal]:
+    """What live repayments have closed so far, per expense."""
     if not expense_ids:
         return {}
+    repayment, (on, *live) = _live_links()
+    query = (
+        db.query(RepaymentLink.expense_transaction_id, func.sum(RepaymentLink.amount))
+        .join(repayment, on)
+        .filter(RepaymentLink.expense_transaction_id.in_(expense_ids), *live)
+    )
+    if exclude_repayment_id is not None:
+        query = query.filter(repayment.id != exclude_repayment_id)
+    rows = query.group_by(RepaymentLink.expense_transaction_id).all()
+    return {row[0]: Decimal(str(row[1])) for row in rows}
+
+
+def links_of(db: Session, repayment_ids: Sequence[UUID]) -> dict[UUID, list[tuple[UUID, Decimal]]]:
+    """The credits each repayment closes, oldest expense first."""
+    if not repayment_ids:
+        return {}
+    expense = aliased(Transaction)
     rows = (
-        db.query(Transaction.repays_transaction_id, func.sum(Transaction.amount))
-        .filter(
-            Transaction.repays_transaction_id.in_(expense_ids),
-            Transaction.deleted_at.is_(None),
+        db.query(
+            RepaymentLink.repayment_transaction_id,
+            RepaymentLink.expense_transaction_id,
+            RepaymentLink.amount,
         )
-        .group_by(Transaction.repays_transaction_id)
+        .join(expense, expense.id == RepaymentLink.expense_transaction_id)
+        .filter(
+            RepaymentLink.repayment_transaction_id.in_(repayment_ids),
+            RepaymentLink.deleted_at.is_(None),
+        )
+        .order_by(expense.date, expense.created_at)
         .all()
     )
-    return {row[0]: Decimal(str(row[1])) for row in rows if row[0] is not None}
+    result: dict[UUID, list[tuple[UUID, Decimal]]] = {}
+    for repayment_id, expense_id, amount in rows:
+        result.setdefault(repayment_id, []).append((expense_id, Decimal(str(amount))))
+    return result
+
+
+def has_links(db: Session, repayment_id: UUID) -> bool:
+    return bool(links_of(db, [repayment_id]))
+
+
+def set_links(db: Session, repayment: Transaction, links: Links) -> None:
+    """
+    Replace what `repayment` closes. The old links are soft-deleted rather than
+    edited, so retention purges them like the rest. Flushes, doesn't commit;
+    validation is the caller's (`validate_repayment_links`).
+    """
+    if repayment.id is None:
+        db.flush()
+    db.query(RepaymentLink).filter(
+        RepaymentLink.repayment_transaction_id == repayment.id,
+        RepaymentLink.deleted_at.is_(None),
+    ).update({RepaymentLink.deleted_at: datetime.now(UTC)}, synchronize_session=False)
+    for expense_id, amount in links:
+        db.add(
+            RepaymentLink(
+                repayment_transaction_id=repayment.id,
+                expense_transaction_id=expense_id,
+                amount=amount,
+            )
+        )
+    # The pre-links column must not keep pointing anywhere once the links say
+    # something else (see the model).
+    repayment.legacy_repays_transaction_id = None
+    db.flush()
+
+
+def retire_links(db: Session, repayment_id: UUID) -> None:
+    """Soft-delete a deleted repayment's links (retention then purges both)."""
+    db.query(RepaymentLink).filter(
+        RepaymentLink.repayment_transaction_id == repayment_id,
+        RepaymentLink.deleted_at.is_(None),
+    ).update({RepaymentLink.deleted_at: datetime.now(UTC)}, synchronize_session=False)
 
 
 def attach_repaid(db: Session, transactions: list[Transaction]) -> None:
     """
-    Fill `repaid_amount` on the expenses in a response, in one query for the
-    whole page. It is not a column, so it is set on the instance; every
-    response containing an expense must go through here, or a value left by an
-    earlier request in the same session would be served stale.
+    Fill `repaid_amount` (credits) and `refunded_amount` (returns) on the
+    expenses in a response, and `repays` on the incomes, one query each for the
+    whole page. They are not columns, so they are set on the instance; every
+    response containing a transaction must go through here, or a value left by
+    an earlier request in the same session would be served stale.
     """
     lent = [t for t in transactions if t.lent_amount is not None]
     repaid = repaid_by_expense(db, [t.id for t in lent])
+    spends = [t for t in transactions if t.type == "expense" and t.amount < 0]
+    refunded = refunded_by_expense(db, [t.id for t in spends])
+    links = links_of(db, [t.id for t in transactions if t.type == "income"])
     for transaction in transactions:
-        value = (
+        repaid_value = (
             repaid.get(transaction.id, Decimal("0"))
             if transaction.lent_amount is not None
             else None
         )
-        setattr(transaction, "repaid_amount", value)  # noqa: B010 — see docstring
+        refunded_value = (
+            refunded.get(transaction.id, Decimal("0"))
+            if transaction.type == "expense" and transaction.amount < 0
+            else None
+        )
+        setattr(transaction, "repaid_amount", repaid_value)  # noqa: B010 — see docstring
+        setattr(transaction, "refunded_amount", refunded_value)  # noqa: B010
+        repays = tuple(
+            {"expense_id": expense_id, "amount": amount}
+            for expense_id, amount in links.get(transaction.id, ())
+        )
+        setattr(transaction, "repays", repays)  # noqa: B010
 
 
 def open_credit_expenses(db: Session, user: User) -> list[Transaction]:
@@ -119,25 +251,7 @@ def _unprocessable(detail: str) -> HTTPException:
     return HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=detail)
 
 
-def validate_repayment(
-    db: Session,
-    user: User,
-    *,
-    expense_id: UUID,
-    amount: Decimal,
-    currency: str,
-    on_date: date_,
-    exclude_id: UUID | None = None,
-) -> Transaction:
-    """
-    Check an income may repay `expense_id` and return that expense.
-
-    Same currency only: the credit is valued with the expense's own frozen
-    rate, and a repayment in another currency would need a second conversion
-    to know how much of the credit it closes (same constraint as giroconti).
-    `exclude_id` is the repayment being edited, so it isn't counted twice
-    against the cap.
-    """
+def _get_credit_expense(db: Session, user: User, expense_id: UUID) -> Transaction:
     expense = (
         db.query(Transaction)
         .join(Account, Account.id == Transaction.account_id)
@@ -154,28 +268,165 @@ def validate_repayment(
         raise _unprocessable(
             "A repayment must point at an expense with an amount fronted for others"
         )
+    return expense
+
+
+def validate_repayment_links(
+    db: Session,
+    user: User,
+    *,
+    links: Links,
+    amount: Decimal,
+    currency: str,
+    on_date: date_,
+    exclude_id: UUID | None = None,
+) -> Decimal | None:
+    """
+    Check an income of `amount` may close these credits, and return its excess
+    (what is left above the links, None if nothing).
+
+    Same currency only: each credit is valued with its expense's own frozen
+    rate, and a repayment in another currency would need a second conversion
+    to know how much of the credit it closes (same constraint as giroconti).
+    `exclude_id` is the repayment being edited, so it isn't counted twice
+    against the caps.
+
+    An excess is accepted only when every credit closes *exactly*: money above
+    a credit still partly open would simply be more repayment, and an excess
+    left on a repayment that doesn't close its credits would count as income
+    twice over once the rest came back.
+    """
+    if not links:
+        raise _unprocessable("A repayment must close at least one credit")
+    expense_ids = [expense_id for expense_id, _ in links]
+    if len(set(expense_ids)) != len(expense_ids):
+        raise _unprocessable("A credit appears twice in the same repayment")
     if amount <= 0:
         raise _unprocessable("A repayment amount must be positive")
-    if currency != expense.currency:
+    if any(link_amount <= 0 for _, link_amount in links):
+        raise _unprocessable("Each credit closed must get a positive amount")
+    closed = sum((link_amount for _, link_amount in links), Decimal("0"))
+    if closed > amount:
         raise _unprocessable(
-            f"A repayment must be in the expense's currency ({expense.currency}, not {currency})"
+            f"The credits closed ({closed}) add up to more than the repayment ({amount})"
         )
-    if on_date < expense.date:
-        raise _unprocessable("A repayment cannot be dated before the expense it pays back")
+    excess = amount - closed if closed < amount else None
 
-    query = db.query(func.coalesce(func.sum(Transaction.amount), 0)).filter(
-        Transaction.repays_transaction_id == expense.id,
-        Transaction.deleted_at.is_(None),
+    already = repaid_by_expense(db, expense_ids, exclude_repayment_id=exclude_id)
+    for expense_id, link_amount in links:
+        expense = _get_credit_expense(db, user, expense_id)
+        label = f"«{expense.description}»" if expense.description else "the expense"
+        if currency != expense.currency:
+            raise _unprocessable(
+                f"A repayment must be in the currency of {label} "
+                f"({expense.currency}, not {currency})"
+            )
+        if on_date < expense.date:
+            raise _unprocessable(
+                f"A repayment cannot be dated before the expense it pays back ({label})"
+            )
+        assert expense.lent_amount is not None  # _get_credit_expense checked it
+        still_open = expense.lent_amount - already.get(expense.id, Decimal("0"))
+        if link_amount > still_open:
+            raise _unprocessable(
+                f"Repayments would exceed the amount fronted on {label} "
+                f"({expense.lent_amount}); {still_open} is still open — "
+                "record the rest as an excess"
+            )
+        if excess is not None and link_amount != still_open:
+            raise _unprocessable(
+                f"An excess is only the part above the open credits: every credit must "
+                f"close exactly ({still_open} is open on {label})"
+            )
+    return excess
+
+
+def validate_repayment(
+    db: Session,
+    user: User,
+    *,
+    expense_id: UUID,
+    amount: Decimal,
+    currency: str,
+    on_date: date_,
+    exclude_id: UUID | None = None,
+    excess: Decimal | None = None,
+) -> Transaction:
+    """
+    The single-credit case of `validate_repayment_links`: `amount − excess`
+    closes `expense_id`. Returns the expense.
+    """
+    if excess is not None and not Decimal("0") < excess < amount:
+        raise _unprocessable("The excess must be positive and smaller than the repayment")
+    validate_repayment_links(
+        db,
+        user,
+        links=[(expense_id, amount - (excess or Decimal("0")))],
+        amount=amount,
+        currency=currency,
+        on_date=on_date,
+        exclude_id=exclude_id,
     )
-    if exclude_id is not None:
-        query = query.filter(Transaction.id != exclude_id)
-    already = Decimal(str(query.scalar()))
-    if already + amount > expense.lent_amount:
-        raise _unprocessable(
-            f"Repayments would exceed the amount fronted ({expense.lent_amount}); "
-            f"{expense.lent_amount - already} is still open"
+    return _get_credit_expense(db, user, expense_id)
+
+
+def open_credit_of(db: Session, expense: Transaction) -> Decimal:
+    """What is still to come back on `expense` (0 if it fronted nothing)."""
+    if expense.lent_amount is None:
+        return Decimal("0")
+    repaid = repaid_by_expense(db, [expense.id]).get(expense.id, Decimal("0"))
+    return max(Decimal("0"), expense.lent_amount - repaid)
+
+
+def close_shortfall(
+    db: Session,
+    user: User,
+    repayment: Transaction,
+    *,
+    category_id: UUID | None,
+) -> list[tuple[Transaction, Transaction]]:
+    """
+    The friend paid back a little less and the user calls it even: what is
+    still open on each credit `repayment` closes becomes the user's own spend,
+    in the repayment's month, on its account (an offset pair per credit, so
+    cash doesn't move). Credits with nothing open write nothing. Flushes,
+    doesn't commit.
+
+    The spend goes to `category_id`, or else to each credit's own category
+    (the dinner's "Ristoranti"), or "Varie". The pairs' rate is the
+    repayment's own (same account currency, same date), already in the cache
+    from writing the repayment, so this reads no new rate halfway through.
+    """
+    db.flush()  # the repayment's links must count in what is still open
+    links = links_of(db, [repayment.id]).get(repayment.id, [])
+    if not links:
+        raise _unprocessable("Only a repayment can close the rest of its credits")
+    pairs = []
+    for expense_id, _ in links:
+        expense = db.get(Transaction, expense_id)
+        if expense is None:
+            continue
+        remainder = open_credit_of(db, expense)
+        if remainder <= 0:
+            continue
+        pairs.append(
+            create_offset(
+                db,
+                user,
+                credit_expense_id=expense.id,
+                account=repayment.account,
+                amount=remainder,
+                on_date=repayment.date,
+                description=f"Differenza rimborso: {expense.description or 'credito'}",
+                category_id=(
+                    category_id
+                    if category_id is not None
+                    else default_category_id(db, expense)
+                ),
+                necessity_level_override=None,
+            )
         )
-    return expense
+    return pairs
 
 
 def create_offset(
@@ -244,18 +495,13 @@ def create_offset(
         category_id=spend_category_id,
         necessity_level_override=necessity_level_override,
     )
-    repayment = _leg(
-        amount,
-        type="income",
-        category_id=repayment_category_id,
-        repays_transaction_id=expense.id,
-    )
+    repayment = _leg(amount, type="income", category_id=repayment_category_id)
     db.add_all([spend, repayment])
     db.flush()  # assigns both ids so they can reference each other
 
     spend.offset_transaction_id = repayment.id
     repayment.offset_transaction_id = spend.id
-    db.flush()
+    set_links(db, repayment, [(expense.id, amount)])
     return spend, repayment
 
 
@@ -272,6 +518,20 @@ def ensure_expense_keeps_covering_repayments(
     leave repayments pointing at a credit that doesn't exist — 409.
     """
     repaid = repaid_by_expense(db, [expense.id]).get(expense.id, Decimal("0"))
+    if (
+        new_lent_amount is not None
+        and expense.lent_amount is not None
+        and new_lent_amount > expense.lent_amount
+        and _has_repayment_with_excess(db, expense.id)
+    ):
+        # An excess is money above a credit that was closed: reopening that
+        # credit would leave the excess counted as income while it still had
+        # something to close.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A repayment of this expense carries an excess — remove it before "
+            "raising the fronted amount",
+        )
     if new_lent_amount is None:
         if repaid > 0:
             raise HTTPException(
@@ -289,15 +549,20 @@ def ensure_expense_keeps_covering_repayments(
         )
 
 
+def _links_to(db: Session, expense_id: UUID) -> Any:
+    """Query over the live links closing `expense_id`, joined to their repayment."""
+    repayment, (on, *live) = _live_links()
+    return (
+        db.query(RepaymentLink)
+        .join(repayment, on)
+        .filter(RepaymentLink.expense_transaction_id == expense_id, *live)
+    ), repayment
+
+
 def ensure_date_precedes_repayments(db: Session, expense: Transaction, new_date: date_) -> None:
     """Moving an expense after a repayment would put the money back before it was spent — 409."""
-    earliest = (
-        db.query(func.min(Transaction.date))
-        .filter(
-            Transaction.repays_transaction_id == expense.id, Transaction.deleted_at.is_(None)
-        )
-        .scalar()
-    )
+    query, repayment = _links_to(db, expense.id)
+    earliest = query.with_entities(func.min(repayment.date)).scalar()
     if earliest is not None and new_date > earliest:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -306,13 +571,14 @@ def ensure_date_precedes_repayments(db: Session, expense: Transaction, new_date:
         )
 
 
+def _has_repayment_with_excess(db: Session, expense_id: UUID) -> bool:
+    query, repayment = _links_to(db, expense_id)
+    return query.filter(repayment.repayment_excess.isnot(None)).first() is not None
+
+
 def has_live_repayments(db: Session, expense_id: UUID) -> bool:
-    return (
-        db.query(Transaction.id)
-        .filter(Transaction.repays_transaction_id == expense_id, Transaction.deleted_at.is_(None))
-        .first()
-        is not None
-    )
+    query, _ = _links_to(db, expense_id)
+    return query.first() is not None
 
 
 # ---------------------------------------------------------------------------
@@ -355,12 +621,14 @@ def load_credit_ledger(db: Session, user: User) -> CreditLedger:
         .all()
     )
     repaid_rows = (
-        db.query(Transaction.date, Transaction.amount * expense.exchange_rate)
-        .join(expense, expense.id == Transaction.repays_transaction_id)
+        db.query(Transaction.date, RepaymentLink.amount * expense.exchange_rate)
+        .join(RepaymentLink, RepaymentLink.repayment_transaction_id == Transaction.id)
+        .join(expense, expense.id == RepaymentLink.expense_transaction_id)
         .join(Account, Account.id == expense.account_id)
         .filter(
             Account.user_id == user.id,
             Account.deleted_at.is_(None),
+            RepaymentLink.deleted_at.is_(None),
             Transaction.deleted_at.is_(None),
             expense.deleted_at.is_(None),
         )

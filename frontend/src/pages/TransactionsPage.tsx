@@ -20,7 +20,7 @@ import { useAllTransactions, useDeleteTransaction, useTransactionsList } from '@
 import { apiErrorMessage } from '@/lib/apiError'
 import { categoryPath, indexById, isMiscCategory, NECESSITY_LABELS, transactionNecessity } from '@/lib/categories'
 import { formatAmount, formatDayHeader } from '@/lib/format'
-import { accountLabel, amountKind, totals } from '@/lib/transactions'
+import { accountLabel, amountKind, repaysOf, totals } from '@/lib/transactions'
 import {
   PAGE_SIZES,
   PERIOD_LABELS,
@@ -103,11 +103,39 @@ function SourceBadge({ t }: { t: Transaction }) {
   )
 }
 
+const BADGE = 'rounded bg-card-2 px-1.5 py-px text-[10px] font-extrabold text-ink-3'
+
 /**
- * What a row means for credits: an expense with a share fronted for others
- * says how much is still to come back; a repayment says it isn't income.
+ * What a row means for credits and returns: an expense with a share fronted
+ * for others says how much is still to come back; a repayment says it isn't
+ * income (but its excess is); a return says it lowers the spend.
  */
 function CreditBadge({ t }: { t: Transaction }) {
+  if (t.refunds_transaction_id) {
+    return (
+      <span title="Reso su una tua spesa: abbassa la spesa del mese in cui arriva, nella stessa categoria. Non è un'entrata" className={`${BADGE} tracking-[0.04em]`}>
+        RESO
+      </span>
+    )
+  }
+  const refunded = Number(t.refunded_amount ?? 0)
+  const refundBadge =
+    refunded > 0 ? (
+      <span title="Parte di questa spesa è tornata con un reso, contato nel mese in cui è arrivato" className={BADGE}>
+        {`reso ${formatAmount(refunded, t.currency)}`}
+      </span>
+    ) : null
+  const creditBadge = <CreditOnlyBadge t={t} />
+  if (!refundBadge) return creditBadge
+  return (
+    <>
+      {creditBadge}
+      {refundBadge}
+    </>
+  )
+}
+
+function CreditOnlyBadge({ t }: { t: Transaction }) {
   if (t.offset_transaction_id) {
     return (
       <span title="Credito chiuso senza contanti: la tua quota è una spesa, il rimborso la compensa. Si eliminano insieme" className="rounded bg-card-2 px-1.5 py-px text-[10px] font-extrabold tracking-[0.04em] text-ink-3">
@@ -115,11 +143,19 @@ function CreditBadge({ t }: { t: Transaction }) {
       </span>
     )
   }
-  if (t.repays_transaction_id) {
+  const repays = repaysOf(t)
+  if (repays.length > 0) {
     return (
-      <span title="Restituisce soldi anticipati: non è un'entrata" className="rounded bg-card-2 px-1.5 py-px text-[10px] font-extrabold tracking-[0.04em] text-ink-3">
-        RIMBORSO
-      </span>
+      <>
+        <span title="Restituisce soldi anticipati: non è un'entrata" className={`${BADGE} tracking-[0.04em]`}>
+          {repays.length > 1 ? `RIMBORSO · ${repays.length} crediti` : 'RIMBORSO'}
+        </span>
+        {t.repayment_excess !== null && (
+          <span title="Quello che ti hanno dato in più del credito: conta come entrata" className={BADGE}>
+            {`+${formatAmount(t.repayment_excess, t.currency)} extra`}
+          </span>
+        )}
+      </>
     )
   }
   if (t.lent_amount === null) return null

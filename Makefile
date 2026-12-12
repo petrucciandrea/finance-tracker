@@ -1,7 +1,7 @@
 # Convenience commands for local development.
 # Run `make help` to list them.
 
-.PHONY: help up down logs test test-cov migrate migrate-down purge purge-dry create-user seed-demo lint fmt shell-backend shell-db
+.PHONY: help up down logs test test-cov migrate migrate-down purge purge-dry create-user seed-demo lint lint-frontend check hooks fmt shell-backend shell-db
 
 help:
 	@echo "up             - start all services (docker compose up -d)"
@@ -16,6 +16,9 @@ help:
 	@echo "create-user    - create an account: make create-user EMAIL=you@example.com"
 	@echo "seed-demo      - (re)create demo@example.com with history since Jan 2025 (local only)"
 	@echo "lint           - run ruff + mypy on the backend"
+	@echo "lint-frontend  - run eslint + tsc on the frontend"
+	@echo "check          - everything CI checks: both lints, the backend tests, the frontend build"
+	@echo "hooks          - run lint + lint-frontend before every git push"
 	@echo "fmt            - auto-format backend code with ruff"
 	@echo "shell-backend  - open a shell in the backend container"
 	@echo "shell-db       - open a psql shell on the dev database"
@@ -78,6 +81,20 @@ migrate-down:
 lint:
 	docker compose exec backend ruff check .
 	docker compose exec backend mypy app
+
+# The frontend half of CI's checks (npm audit aside). On the host, where the
+# frontend's node_modules live (`npm ci` in frontend/ on a fresh clone).
+lint-frontend:
+	cd frontend && npm run lint && npx tsc -b
+
+# What CI runs before a merge, so a PR doesn't come back red: run it before
+# pushing anything that touches code. The audits stay in CI.
+check: lint lint-frontend test
+	cd frontend && npm run build
+
+# The pre-push hook (.githooks/pre-push) runs the fast part of `check`.
+hooks:
+	git config core.hooksPath .githooks
 
 fmt:
 	docker compose exec backend ruff format .

@@ -31,7 +31,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session, aliased
 
 from app.models import Account, Category, Transaction, User
-from app.services.credits import net_expense_base
+from app.services.credits import counts_as_income, income_counted_base, net_expense_base
 
 # The bucket key used for spend whose category carries no necessity level
 # (and whose parent carries none either). Kept as an explicit constant
@@ -155,15 +155,16 @@ def income_total(db: Session, user: User, *, date_from: date_, date_to: date_) -
     category = aliased(Category)
 
     total = (
-        db.query(func.coalesce(func.sum(Transaction.amount_base_currency), 0))
+        db.query(func.coalesce(func.sum(income_counted_base()), 0))
         .join(Account, Account.id == Transaction.account_id)
         .outerjoin(category, category.id == Transaction.category_id)
         .filter(
             Account.user_id == user.id,
             Transaction.deleted_at.is_(None),
             Transaction.type == "income",
-            # Somebody paying back money fronted for them is cash, not income.
-            Transaction.repays_transaction_id.is_(None),
+            # Somebody paying back money fronted for them is cash, not income —
+            # except what they handed over above the credit.
+            counts_as_income(),
             Transaction.date >= date_from,
             Transaction.date <= date_to,
             # A transaction with no category can't be opted out, so NULL
@@ -192,7 +193,7 @@ def income_by_category(
             category.id.label("category_id"),
             category.name.label("category_name"),
             func.coalesce(category.excluded_from_income_base, False).label("excluded"),
-            func.coalesce(func.sum(Transaction.amount_base_currency), 0).label("total"),
+            func.coalesce(func.sum(income_counted_base()), 0).label("total"),
         )
         .join(Account, Account.id == Transaction.account_id)
         .outerjoin(category, category.id == Transaction.category_id)
@@ -200,7 +201,7 @@ def income_by_category(
             Account.user_id == user.id,
             Transaction.deleted_at.is_(None),
             Transaction.type == "income",
-            Transaction.repays_transaction_id.is_(None),
+            counts_as_income(),
             Transaction.date >= date_from,
             Transaction.date <= date_to,
         )

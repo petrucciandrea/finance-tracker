@@ -57,6 +57,7 @@ from app.models import (
     VehicleDeadline,
 )
 from app.services import asset_prices
+from app.services import credits as credits_service
 from app.services import flat_rate as flat_rate_service
 from app.services.exchange_rates import get_rate, get_rate_history
 from app.services.periods import add_months
@@ -291,10 +292,31 @@ class Seeder:
 
     # -- writers ------------------------------------------------------------
 
-    def spend(self, account: str, day: date_ | None, value: Decimal, category: str, desc: str):
+    def spend(
+        self, account: str, day: date_ | None, value: Decimal, category: str, desc: str
+    ) -> Transaction | None:
         if day is None:
+            return None
+        return self._tx(account, day, -value, category, desc, "expense")
+
+    def give_back(
+        self,
+        account: str,
+        day: date_ | None,
+        value: Decimal,
+        purchase: Transaction | None,
+        category: str,
+        desc: str,
+    ) -> None:
+        """
+        A return (reso) on the user's own purchase: an expense with a *positive* amount
+        in the purchase's category, so it lowers that month's spend instead of reading
+        as income (services/refunds.py).
+        """
+        if day is None or purchase is None:
             return
-        self._tx(account, day, -value, category, desc, "expense")
+        self.db.flush()  # the purchase needs its id
+        self._tx(account, day, value, category, desc, "expense", refunds_transaction_id=purchase.id)
 
     def earn(self, account: str, day: date_ | None, value: Decimal, category: str, desc: str):
         if day is None:
@@ -338,28 +360,55 @@ class Seeder:
         category: str,
         desc: str,
         repayments: list[tuple[int, Decimal, str]],
-    ) -> None:
+        *,
+        excess: Decimal | None = None,
+        write_off_rest: bool = False,
+    ) -> Transaction | None:
         """
         Pay for a group (the user's own share is total − lent), then the friends pay
         back: (days later, amount, description). A repayment still ahead of today is left
         out, so a recent one shows as an open credit.
+
+        Real repayments are rarely exact: `excess` is what the *last* one handed over
+        above the credit (counted as income), and `write_off_rest` closes what the last
+        one left open as the user's own spend (credits.close_shortfall).
         """
         if day is None:
-            return
+            return None
         expense = self._tx(account, day, -total, category, desc, "expense", lent_amount=lent)
         self.db.flush()
-        for after, value, who in repayments:
+        for index, (after, value, who) in enumerate(repayments):
             paid = day + timedelta(days=after)
-            if paid <= self.today:
-                self._tx(
-                    account,
-                    paid,
-                    value,
-                    "Rimborsi",
-                    who,
-                    "income",
-                    repays_transaction_id=expense.id,
+            if paid > self.today:
+                continue
+            last = index == len(repayments) - 1
+            extra = excess if last else None
+            repayment = self._tx(
+                account, paid, value, "Rimborsi", who, "income", repayment_excess=extra
+            )
+            credits_service.set_links(
+                self.db, repayment, [(expense.id, value - (extra or Decimal("0")))]
+            )
+            if last and write_off_rest:
+                credits_service.close_shortfall(
+                    self.db, self.user, repayment, category_id=self.cat[category].id
                 )
+        return expense
+
+    def repay_together(
+        self,
+        account: str,
+        day: date_ | None,
+        who: str,
+        credits: list[tuple[Transaction | None, Decimal]],
+    ) -> None:
+        """One bank movement paying back several credits at once: (expense, amount)."""
+        links = [(expense.id, value) for expense, value in credits if expense is not None]
+        if day is None or day > self.today or not links:
+            return
+        total = sum((value for _, value in links), Decimal("0"))
+        repayment = self._tx(account, day, total, "Rimborsi", who, "income")
+        credits_service.set_links(self.db, repayment, links)
 
     def transfer(self, src: str, dst: str, day: date_ | None, value: Decimal, desc: str, cat: str):
         if day is None:
@@ -761,8 +810,10 @@ class Seeder:
             [
                 (1, money(60), "Satispay da Giulia"),
                 (2, money(60), "Bonifico da Marco"),
-                (6, money(60), "Satispay da Sara"),
+                # Rounded up: the 2 above her share is income, not repayment.
+                (6, money(62), "Satispay da Sara"),
             ],
+            excess=money(2),
         )
         self.spend("revolut", at(2025, 5, 17), money(60), "Regali", "Regalo compleanno")
 
@@ -803,7 +854,9 @@ class Seeder:
             money(120),
             "Cinema e eventi",
             "Biglietti concerto (3)",
-            [(3, money(60), "Satispay da Luca"), (11, money(60), "Satispay da Sara")],
+            # Sara sent 55 and nobody chased the 5: written off as the user's spend.
+            [(3, money(60), "Satispay da Luca"), (11, money(55), "Satispay da Sara")],
+            write_off_rest=True,
         )
         # The savings account carries the months the invoices don't yet cover.
         for day, value in [
@@ -815,7 +868,38 @@ class Seeder:
             self.transfer(
                 "deposito", "intesa", at(*day), money(value), "Prelievo dai risparmi", "Risparmio"
             )
-        self.earn("revolut", at(2025, 11, 7), money(64), "Rimborsi", "Rimborso reso Zalando")
+        # Marco settles two things at once with one bank transfer: one row, two credits.
+        pizza = self.front(
+            "revolut",
+            at(2026, 2, 7),
+            money(54),
+            money(18),
+            "Ristoranti e bar",
+            "Pizza (pago anche per Marco)",
+            [],
+        )
+        train = self.front(
+            "revolut",
+            at(2026, 2, 20),
+            money(68),
+            money(34),
+            "Treni e mezzi",
+            "Biglietti treno Roma (anche Marco)",
+            [],
+        )
+        self.repay_together(
+            "revolut",
+            at(2026, 3, 2),
+            "Bonifico da Marco (pizza + treno)",
+            [(pizza, money(18)), (train, money(34))],
+        )
+        # Two sizes ordered, one sent back: the return lowers November's clothes spend.
+        zalando = self.spend(
+            "revolut", at(2025, 10, 29), money(128), "Abbigliamento", "Ordine Zalando"
+        )
+        self.give_back(
+            "revolut", at(2025, 11, 7), money(64), zalando, "Abbigliamento", "Reso Zalando"
+        )
         self.spend("revolut", at(2025, 12, 13), money(285), "Regali", "Regali di Natale")
 
         # 2026: the work grows.
@@ -855,7 +939,12 @@ class Seeder:
         self.spend(
             "intesa", at(2026, 11, 27), money(699), "Elettronica", "Smartphone (Black Friday)"
         )
-        self.earn("revolut", at(2026, 11, 9), money(48), "Rimborsi", "Rimborso reso Amazon")
+        amazon = self.spend(
+            "revolut", at(2026, 10, 30), money(96), "Elettronica", "Ordine Amazon (2 articoli)"
+        )
+        self.give_back(
+            "revolut", at(2026, 11, 9), money(48), amazon, "Elettronica", "Reso Amazon"
+        )
         # Recent, only partly paid back: an open credit in net worth.
         self.front(
             "revolut",

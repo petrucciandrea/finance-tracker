@@ -419,6 +419,14 @@ class Category(ORMBase):
 # Transactions
 # ---------------------------------------------------------------------------
 
+class RepaymentLink(BaseModel):
+    """One credit a repayment closes, and how much of it (the expense's currency)."""
+    model_config = ConfigDict(from_attributes=True)
+
+    expense_id: UUID
+    amount: Decimal = Field(gt=0, max_digits=18, decimal_places=8)
+
+
 class TransactionCreate(BaseModel):
     account_id: UUID
     category_id: UUID | None = None
@@ -432,8 +440,24 @@ class TransactionCreate(BaseModel):
     # Expense only: the part paid on behalf of others (same currency as the
     # expense). The spend counts only the rest.
     lent_amount: Decimal | None = Field(default=None, gt=0, max_digits=18, decimal_places=8)
-    # Income only: the expense this pays back.
+    # Income only: the credits this pays back, with how much goes to each. The
+    # links add up to `amount` or less; the rest is the excess, counted as
+    # income and accepted only when every credit closes exactly.
+    repays: list[RepaymentLink] | None = None
+    # Shorthand for a single credit, closed by `amount - repayment_excess`.
+    # Not together with `repays`.
     repays_transaction_id: UUID | None = None
+    repayment_excess: Decimal | None = Field(
+        default=None, gt=0, max_digits=18, decimal_places=8
+    )
+    # Repayment only, write-only: what is still open on its credits after this
+    # repayment is written off as the user's own spend (offset pairs, see
+    # credits.py), in `shortfall_category_id` or each credit's own category.
+    close_credit_shortfall: bool = False
+    shortfall_category_id: UUID | None = None
+    # Expense with a positive amount only: the expense of the user's this
+    # returns part of (a reso). It lowers the spend of the month it arrives in.
+    refunds_transaction_id: UUID | None = None
 
 
 class CreditOffsetCreate(BaseModel):
@@ -476,7 +500,19 @@ class TransactionUpdate(BaseModel):
     necessity_level_override: NecessityLevel | None = None
     # Explicit null clears it, which is why these are read from the unset fields.
     lent_amount: Decimal | None = Field(default=None, gt=0, max_digits=18, decimal_places=8)
+    # As on create; `repays: []` or null (or `repays_transaction_id: null`)
+    # makes it a plain income again.
+    repays: list[RepaymentLink] | None = None
     repays_transaction_id: UUID | None = None
+    repayment_excess: Decimal | None = Field(
+        default=None, gt=0, max_digits=18, decimal_places=8
+    )
+    # Write-only, as on create: applied after the edit, not stored.
+    close_credit_shortfall: bool | None = None
+    shortfall_category_id: UUID | None = None
+    # Linking an income here turns it into a return (an expense with a positive
+    # amount: a CSV import types it `income` by sign); unlinking turns it back.
+    refunds_transaction_id: UUID | None = None
 
 
 class Transaction(ORMBase):
@@ -496,8 +532,15 @@ class Transaction(ORMBase):
     # `repaid_amount` is null whenever `lent_amount` is.
     lent_amount: Decimal | None = None
     repaid_amount: Decimal | None = None
-    # Income that pays back an expense; it is not income in any total.
-    repays_transaction_id: UUID | None = None
+    # Income that pays back credits (empty otherwise); it is not income in
+    # any total, except `repayment_excess`, the part above the credits closed.
+    repays: list[RepaymentLink] = []
+    repayment_excess: Decimal | None = None
+    # A return: an expense with a positive amount, pointing at the expense it
+    # gives part of back. `refunded_amount` is set on every live expense with
+    # a negative amount (0 when nothing came back), null otherwise.
+    refunds_transaction_id: UUID | None = None
+    refunded_amount: Decimal | None = None
     # The other leg of a credit settled in kind (spend ↔ repayment).
     offset_transaction_id: UUID | None = None
     # The other leg of a giroconto, when there is one. Null on every

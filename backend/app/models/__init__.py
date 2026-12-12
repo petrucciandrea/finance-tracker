@@ -21,12 +21,14 @@ from sqlalchemy import (
     Date,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     String,
     UniqueConstraint,
     false,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -255,10 +257,31 @@ class Transaction(Base, TimestampMixin, SoftDeleteMixin):
     # that belongs in net worth, never in cash.
     lent_amount: Mapped[Decimal | None] = mapped_column(Numeric(18, 8), nullable=True)
 
-    # Income only: this entry is somebody paying back a `lent_amount`. It moves
-    # cash and closes the credit, but it is not income — the spend was already
-    # netted when it was booked.
-    repays_transaction_id: Mapped[uuid.UUID | None] = mapped_column(
+    # LEGACY, read by nothing: a repayment used to point at a single expense
+    # here. `RepaymentLink` replaced it (one repayment, several credits); the
+    # column stays for the code still running during the deploy window and is
+    # dropped by a later migration. Mapped under another name so nobody reaches
+    # for it by mistake; every write of a row's links clears it.
+    legacy_repays_transaction_id: Mapped[uuid.UUID | None] = mapped_column(
+        "repays_transaction_id",
+        PG_UUID(as_uuid=True),
+        ForeignKey("transactions.id"),
+        nullable=True,
+        index=True,
+    )
+
+    # Repayment only: the part of `amount` above the credits it closes (the
+    # friend rounded up). It counts as income; the rest is split over the
+    # repayment's links. Kept on the same row so the bank's single movement is
+    # never split in two.
+    repayment_excess: Mapped[Decimal | None] = mapped_column(Numeric(18, 8), nullable=True)
+
+    # A return on one of the user's own expenses: stored as an `expense` with a
+    # *positive* amount, so every spend aggregate (they all sum signed values)
+    # subtracts it in the month it arrives in, in the expense's category, and
+    # no income total ever sees it. Netting the original month instead would
+    # rewrite a month already closed.
+    refunds_transaction_id: Mapped[uuid.UUID | None] = mapped_column(
         PG_UUID(as_uuid=True), ForeignKey("transactions.id"), nullable=True, index=True
     )
 
@@ -272,9 +295,15 @@ class Transaction(Base, TimestampMixin, SoftDeleteMixin):
         PG_UUID(as_uuid=True), ForeignKey("transactions.id"), nullable=True, index=True
     )
 
-    # Not a column: how much of `lent_amount` has come back. Set on the instances
-    # of a response by services.credits.attach_repaid, None until then.
+    # Not columns: how much of `lent_amount` has come back, and how much of an
+    # expense came back through returns. Set on the instances of a response by
+    # services.credits.attach_repaid, None until then.
     repaid_amount: ClassVar[Decimal | None] = None
+    refunded_amount: ClassVar[Decimal | None] = None
+    # Not a column either: the credits a repayment closes, as
+    # {"expense_id", "amount"} dicts, also set by attach_repaid. Empty = not a
+    # repayment. A tuple so the class-level default can't be mutated.
+    repays: ClassVar[tuple[dict[str, object], ...]] = ()
 
     account: Mapped["Account"] = relationship(back_populates="transactions")
     category: Mapped["Category | None"] = relationship(back_populates="transactions")
@@ -317,6 +346,55 @@ class Transaction(Base, TimestampMixin, SoftDeleteMixin):
         CheckConstraint(
             "offset_transaction_id IS NULL OR offset_transaction_id <> id",
             name="ck_transactions_offset_not_self",
+        ),
+        CheckConstraint(
+            "repayment_excess IS NULL OR "
+            "(type = 'income' AND repayment_excess > 0 AND repayment_excess < amount)",
+            name="ck_transactions_repayment_excess",
+        ),
+        CheckConstraint(
+            "refunds_transaction_id IS NULL OR (type = 'expense' AND amount > 0 "
+            "AND refunds_transaction_id <> id AND lent_amount IS NULL)",
+            name="ck_transactions_refund",
+        ),
+    )
+
+
+class RepaymentLink(Base, TimestampMixin, SoftDeleteMixin):
+    """
+    One credit closed by a repayment, and by how much. A repayment (an
+    `income`) has one link per credit it pays back: a friend settling three
+    dinners at once makes one bank movement, kept as one row. The links' sum is
+    the repayment's `amount` minus its `repayment_excess`.
+
+    A repayment's links live and die with it: deleting the repayment or
+    re-pointing it soft-deletes them (so retention purges them alongside),
+    and every query also checks the repayment row itself.
+    """
+
+    __tablename__ = "repayment_links"
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    repayment_transaction_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("transactions.id"), nullable=False, index=True
+    )
+    expense_transaction_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("transactions.id"), nullable=False, index=True
+    )
+    amount: Mapped[Decimal] = mapped_column(Numeric(18, 8), nullable=False)
+
+    __table_args__ = (
+        CheckConstraint("amount > 0", name="ck_repayment_links_amount"),
+        CheckConstraint(
+            "repayment_transaction_id <> expense_transaction_id",
+            name="ck_repayment_links_not_self",
+        ),
+        Index(
+            "uq_repayment_links_live_pair",
+            "repayment_transaction_id",
+            "expense_transaction_id",
+            unique=True,
+            postgresql_where=text("deleted_at IS NULL"),
         ),
     )
 

@@ -2071,3 +2071,186 @@ class FlatRateSummary(BaseModel):
     provision: ProvisionStatus
     gap: Decimal  # provision − cash_requirement
     deadlines: list[F24Deadline]
+
+
+# ---------------------------------------------------------------------------
+# Reports (computed on demand, never stored)
+# ---------------------------------------------------------------------------
+
+class ReportFormat(str, Enum):
+    json = "json"
+    csv = "csv"
+
+
+class TransactionsReportParams(TransactionFilterParams):
+    # A statement reads a giroconto once, as on screen; per account the leg
+    # on that account is shown anyway (see TransactionFilterParams).
+    merge_transfer_legs: bool = True
+    format: ReportFormat = ReportFormat.json
+
+
+class TransactionsReportRow(BaseModel):
+    id: UUID
+    date: date_
+    account_id: UUID
+    account_name: str
+    account_deleted: bool
+    category_id: UUID | None = None
+    category_name: str | None = None
+    description: str | None = None
+    type: TransactionType
+    amount: Decimal
+    currency: str
+    amount_base_currency: Decimal
+    exchange_rate: Decimal
+    lent_amount: Decimal | None = None
+    repaid_amount: Decimal | None = None
+    # A repayment: the credits it closes, and what it paid above them.
+    repays_total: Decimal | None = None
+    repayment_excess: Decimal | None = None
+    awaiting_credit: bool = False
+    is_refund: bool = False
+    counterpart_account_name: str | None = None
+    # Only on a statement of one account with no other filter: the balance
+    # after this row, in the account's currency.
+    running_balance: Decimal | None = None
+
+
+class TransactionsReport(BaseModel):
+    generated_at: datetime
+    base_currency: str
+    date_from: date_ | None = None
+    date_to: date_ | None = None
+    account_id: UUID | None = None
+    account_name: str | None = None
+    account_currency: str | None = None
+    category_id: UUID | None = None
+    category_name: str | None = None
+    type: TransactionType | None = None
+    kind: TransactionKind | None = None
+    rows: list[TransactionsReportRow]
+    # Cash in and out of the rows listed, in base currency (frozen rates).
+    total_in_base_currency: Decimal
+    total_out_base_currency: Decimal
+    # With one account: its balance before date_from and at date_to, over
+    # every movement whatever the other filters, in the account's currency.
+    opening_balance: Decimal | None = None
+    closing_balance: Decimal | None = None
+
+
+class SummaryReportPeriod(str, Enum):
+    month = "month"
+    year = "year"
+
+
+class SummaryReportParams(BaseModel):
+    period: SummaryReportPeriod = SummaryReportPeriod.month
+    # Any day in the period; today when omitted.
+    date: date_ | None = None
+    format: ReportFormat = ReportFormat.json
+
+
+class SummaryCategoryRow(BaseModel):
+    category_id: UUID | None = None  # None = spend with no category
+    category_name: str | None = None
+    parent_id: UUID | None = None
+    parent_name: str | None = None
+    amount: Decimal  # own share, positive; returns already netted
+
+
+class SummaryMonthRow(BaseModel):
+    month: date_  # first day
+    income: Decimal  # the plan's base, as in `allocation.income_total`
+    spend: Decimal
+    savings: Decimal  # income − spend
+
+
+class SummaryReport(BaseModel):
+    generated_at: datetime
+    base_currency: str
+    period: SummaryReportPeriod
+    period_start: date_
+    period_end: date_
+    # The period is not over yet (or hasn't started): its figures will move.
+    is_partial: bool
+    # Every income that counts as income, the categories kept out of the plan's
+    # base included; `allocation.income_total` is the base itself.
+    income_total: Decimal
+    spend_total: Decimal
+    savings: Decimal  # allocation.income_total − spend_total, as the plan's residual
+    savings_rate: float | None  # None without income
+    allocation: AllocationStatus
+    expense_by_category: list[SummaryCategoryRow]
+    # Yearly only: one row per month up to the end of the period.
+    months: list[SummaryMonthRow]
+
+
+class NetWorthReportParams(BaseModel):
+    date: date_ | None = None  # today when omitted
+    format: ReportFormat = ReportFormat.json
+
+
+class NetWorthReportAccount(BaseModel):
+    account_id: UUID
+    account_name: str
+    account_type: str
+    currency: str
+    closed_at: date_ | None = None
+    balance: Decimal
+    balance_base_currency: Decimal
+
+
+class NetWorthReportHolding(BaseModel):
+    account_id: UUID
+    account_name: str
+    asset_id: UUID
+    symbol: str
+    name: str
+    asset_type: str
+    quantity: Decimal
+    currency: str
+    price: Decimal | None = None  # None: no quote on or before the date
+    value_base_currency: Decimal | None = None
+
+
+class NetWorthReportPhysicalAsset(BaseModel):
+    id: UUID
+    name: str
+    kind: PhysicalAssetKind
+    value_base_currency: Decimal | None = None  # None: no spot quote
+
+
+class NetWorthReport(BaseModel):
+    generated_at: datetime
+    base_currency: str
+    date: date_
+    total_net_worth: Decimal
+    total_cash_balance: Decimal
+    total_holdings_value: Decimal  # priced positions only
+    total_physical_assets_value: Decimal
+    total_credits_value: Decimal
+    total_advances_value: Decimal
+    # P.IVA taxes: debt − credit = liability, subtracted from net worth.
+    total_tax_liability: Decimal
+    total_tax_debt: Decimal
+    total_tax_credit: Decimal
+    accounts: list[NetWorthReportAccount]
+    holdings: list[NetWorthReportHolding]
+    physical_assets: list[NetWorthReportPhysicalAsset]
+    # Something held couldn't be priced on the date and is left out of the totals.
+    has_unpriced: bool
+
+
+class FlatRateReportParams(BaseModel):
+    year: int | None = Field(default=None, ge=2000, le=2100)  # this year when omitted
+    format: ReportFormat = ReportFormat.json
+
+
+class FlatRateReport(BaseModel):
+    generated_at: datetime
+    base_currency: str
+    year: int
+    # The same three responses the "Fatture" page reads for the year.
+    summary: FlatRateSummary
+    invoices: list[Invoice]  # issued or collected in the year
+    payments: list[TaxPayment]  # paid in the year or for it

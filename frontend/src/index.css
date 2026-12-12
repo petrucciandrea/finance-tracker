@@ -74,6 +74,38 @@
   color-scheme: dark;
 }
 
+/* Paper is white whatever the theme: a printed report (or its PDF) in the dark
+   palette would be light text on nothing. Same values as the light @theme. */
+@media print {
+  .dark {
+    --color-bg: #FFFFFF;
+    --color-card: #FFFFFF;
+    --color-card-2: #F4F5F7;
+    --color-ink: #101828;
+    --color-ink-2: #3F4A5A;
+    --color-ink-3: #5F6B7A;
+    --color-line: #E1E4E9;
+    --color-field: #D5DAE1;
+    --color-accent: #1D5C8C;
+    --color-accent-soft: #E2EDF6;
+    --color-pos: #11764C;
+    --color-pos-soft: #E1F2EA;
+    --color-neg: #B4381A;
+    --color-neg-soft: #FBE7E0;
+    --color-warn: #8A5A00;
+    --color-warn-soft: #FBF0D9;
+    color-scheme: light;
+  }
+
+  body {
+    background: #FFFFFF;
+  }
+
+  @page {
+    margin: 14mm 12mm;
+  }
+}
+
 @layer base {
   html {
     color-scheme: light;

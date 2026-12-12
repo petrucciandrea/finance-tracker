@@ -277,3 +277,11 @@ export function LightbulbIcon(props: IconProps) {
     </BaseIcon>
   )
 }
+
+export function ReportIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M6 2h9l5 5v15H6zM14 2v6h6M9 18v-4M12.5 18v-7M16 18v-2" />
+    </BaseIcon>
+  )
+}

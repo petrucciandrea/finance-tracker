@@ -1407,3 +1407,165 @@ export interface TargetsReplacePayload {
   tolerance_pct?: string
   targets: { bucket: string; target_pct: string }[]
 }
+
+// --- Reports (computed on demand; mirrors the `*Report` schemas) ---
+
+export type ReportType = 'transactions' | 'summary' | 'net-worth' | 'flat-rate'
+
+export interface TransactionsReportParams {
+  date_from?: string
+  date_to?: string
+  account_id?: string
+  category_id?: string
+  type?: TransactionType
+  kind?: TransactionKind
+}
+
+export interface TransactionsReportRow {
+  id: string
+  date: string
+  account_id: string
+  account_name: string
+  account_deleted: boolean
+  category_id: string | null
+  category_name: string | null
+  description: string | null
+  type: TransactionType
+  amount: string
+  currency: string
+  amount_base_currency: string
+  exchange_rate: string
+  lent_amount: string | null
+  repaid_amount: string | null
+  repays_total: string | null
+  repayment_excess: string | null
+  awaiting_credit: boolean
+  is_refund: boolean
+  counterpart_account_name: string | null
+  // Only on a statement of one account with no other filter.
+  running_balance: string | null
+}
+
+export interface TransactionsReport {
+  generated_at: string
+  base_currency: string
+  date_from: string | null
+  date_to: string | null
+  account_id: string | null
+  account_name: string | null
+  account_currency: string | null
+  category_id: string | null
+  category_name: string | null
+  type: TransactionType | null
+  kind: TransactionKind | null
+  rows: TransactionsReportRow[]
+  total_in_base_currency: string
+  total_out_base_currency: string
+  opening_balance: string | null
+  closing_balance: string | null
+}
+
+export type SummaryReportPeriod = 'month' | 'year'
+
+export interface SummaryReportParams {
+  period: SummaryReportPeriod
+  date?: string // any day in the period
+}
+
+export interface SummaryCategoryRow {
+  category_id: string | null // null = spend with no category
+  category_name: string | null
+  parent_id: string | null
+  parent_name: string | null
+  amount: string // own share, positive; returns already netted
+}
+
+export interface SummaryMonthRow {
+  month: string // first day
+  income: string
+  spend: string
+  savings: string
+}
+
+export interface SummaryReport {
+  generated_at: string
+  base_currency: string
+  period: SummaryReportPeriod
+  period_start: string
+  period_end: string
+  is_partial: boolean
+  // Every income that counts as income; allocation.income_total is the plan's base.
+  income_total: string
+  spend_total: string
+  savings: string
+  savings_rate: number | null
+  allocation: AllocationStatus
+  expense_by_category: SummaryCategoryRow[]
+  months: SummaryMonthRow[] // yearly only
+}
+
+export interface NetWorthReportParams {
+  date?: string // today when omitted
+}
+
+export interface NetWorthReportAccount {
+  account_id: string
+  account_name: string
+  account_type: AccountType
+  currency: string
+  closed_at: string | null
+  balance: string
+  balance_base_currency: string
+}
+
+export interface NetWorthReportHolding {
+  account_id: string
+  account_name: string
+  asset_id: string
+  symbol: string
+  name: string
+  asset_type: string
+  quantity: string
+  currency: string
+  price: string | null // null: no quote on or before the date
+  value_base_currency: string | null
+}
+
+export interface NetWorthReportPhysicalAsset {
+  id: string
+  name: string
+  kind: PhysicalAssetKind
+  value_base_currency: string | null
+}
+
+export interface NetWorthReport {
+  generated_at: string
+  base_currency: string
+  date: string
+  total_net_worth: string
+  total_cash_balance: string
+  total_holdings_value: string
+  total_physical_assets_value: string
+  total_credits_value: string
+  total_advances_value: string
+  total_tax_liability: string
+  total_tax_debt: string
+  total_tax_credit: string
+  accounts: NetWorthReportAccount[]
+  holdings: NetWorthReportHolding[]
+  physical_assets: NetWorthReportPhysicalAsset[]
+  has_unpriced: boolean
+}
+
+export interface FlatRateReportParams {
+  year?: number
+}
+
+export interface FlatRateReport {
+  generated_at: string
+  base_currency: string
+  year: number
+  summary: FlatRateSummary
+  invoices: Invoice[] // issued or collected in the year
+  payments: TaxPayment[] // paid in the year or for it
+}

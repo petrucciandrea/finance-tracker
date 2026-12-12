@@ -151,6 +151,14 @@ const monthLong = new Intl.DateTimeFormat(LOCALE, { month: 'long' })
 const monthShort = new Intl.DateTimeFormat(LOCALE, { month: 'short' })
 const weekdayShort = new Intl.DateTimeFormat(LOCALE, { weekday: 'short' })
 
+const numericDate = new Intl.DateTimeFormat(LOCALE, { day: '2-digit', month: '2-digit', year: 'numeric' })
+const dateTime = new Intl.DateTimeFormat(LOCALE, { dateStyle: 'long', timeStyle: 'short' })
+
+/** "06/10/2026" — dense tables and printed reports. */
+export const formatNumericDate = (value: string | Date) => numericDate.format(asDate(value))
+/** "12 dicembre 2026 alle ore 19:20", from a full ISO timestamp (local time). */
+export const formatDateTime = (iso: string) => dateTime.format(new Date(iso))
+
 /** "6 ott" */
 export const formatShortDate = (value: string | Date) => shortDate.format(asDate(value))
 /** "Martedì 6 ottobre" */

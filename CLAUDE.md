@@ -31,6 +31,9 @@ Personal finance tracker, built in phases:
 10. **Portfolio composition and guardrails** — allocation by asset class / region / sector /
    currency (pillar 4 only), per-product weights (user > reference file > type default), and
    user-set rules (targets, caps, idle cash, minimum invested share) with alerts
+11. **Reports** — on-demand documents (`/reports`): movements (a statement with one account),
+   month/year summary against the plan, net worth on a date, the P.IVA year. Each is a
+   printable page ("Stampa / PDF" = the browser's print) and a CSV; nothing is stored
 
 Single-user-per-account app; multi-user capable but built for personal use.
 
@@ -67,13 +70,15 @@ finance-tracker/
 │   │   ├── routers/          # auth, accounts, categories, transactions, budgets,
 │   │   │                     # planning, savings_goals, portfolio, physical_assets,
 │   │   │                     # flat_rate, vehicle_deadlines, alerts,
-│   │   │                     # portfolio_allocation, portfolio_rules
+│   │   │                     # portfolio_allocation, portfolio_rules, reports
 │   │   ├── data/             # asset_exposures.json (reference weights of common ETFs)
 │   │   └── services/         # exchange_rates, csv_import, asset_prices, net_worth,
 │   │                         # necessity, planning, waterfall, transfers, periods,
 │   │                         # ownership, physical_assets, flat_rate, credits, alerts,
 │   │                         # pillars, portfolio_allocation, asset_profiles,
-│   │                         # portfolio_rules, plan_alerts
+│   │                         # portfolio_rules, plan_alerts, transaction_filters,
+│   │                         # net_worth_timeline, flat_rate_views,
+│   │                         # reports/ (one module per report + csv_export)
 │   └── tests/
 └── frontend/
     └── src/
@@ -844,6 +849,44 @@ overdue / due within 14 days / behind schedule / dated within 3 years but ≥ 50
 crypto; broken rules; buying while the emergency fund is short; stale weights. All `once`
 with the month (or the date) in the id: allocations move with prices daily and a banner
 that returned on every visit would be dismissed unread.
+
+### Reports: computed on demand, from the screens' own code
+`GET /reports/{transactions,summary,net-worth,flat-rate}` (`services/reports/`), JSON for the
+printable page and `format=csv` for a spreadsheet. No table, no history of generated reports: a
+closed period reads the same every time because the amounts underneath are frozen at write time.
+Every figure comes from the code the screens use, never a second implementation:
+
+- **Movements**: `services/transaction_filters.py` holds the list's filters, shared with
+  `GET /transactions`. With one account and no other filter it is a statement (opening, running
+  and closing balance); the balances always cover every movement of the account. Over 10,000 rows
+  is a 422 (narrow the period).
+- **Summary**: `planning.allocation_between` (the planning page's allocation, over any range) and
+  `necessity`'s spend/income aggregates, so repayments and advances aren't income and spend is
+  the own share net of returns. A past period is measured against **today's** plan percentages.
+  The year's month-by-month table calls the same functions per month, on purpose, rather than a
+  second GROUP BY that could drift.
+- **Net worth on a date**: `services/net_worth_timeline.py` is the `/portfolio/history` loop,
+  moved out of the router with a per-line detail. The chart and the report share it, so the
+  point drawn on a day and the report of that day are one number. It uses the latest daily
+  close on or before the date, not `/net-worth`'s live quote: today's report can differ from the
+  dashboard by the day's move. Unpriced positions are `None` and left out of the totals.
+  Patch quote functions at `app.services.net_worth_timeline` in tests (import site).
+  CoinGecko's history is asked only for the last 364 days (`COINGECKO_HISTORY_DAYS`): a range
+  reaching further back is refused whole, and the "Tutto" chart used to lose every crypto price.
+  On the current day a short range gets hourly points and a long one daily ones, so the report
+  and the chart can differ by the intraday move; closed days match.
+- **P.IVA year**: `services/flat_rate_views.py` (summary, invoices, F24s), moved out of the
+  flat-rate router; the "Fatture" page and the report read the same responses. Available
+  whatever `work_type`, like the API; only the index hides it.
+
+**CSV**: `;` separator, decimal comma (always at least two decimals), UTF-8 with BOM, so it opens
+by double click in an Italian Excel. Long format (section, item, amount, …) rather than blocks
+with different columns. Text cells starting with `= + - @` (or a tab/CR) are prefixed with `'`:
+descriptions come from bank CSVs and would otherwise run as formulas. Amounts are **not** masked
+by "Nascondi importi" (an explicit download, like the GDPR export); the page is, via `format.ts`.
+**Print**: Tailwind `print:` variants hide the app chrome, and `index.css` resets the dark
+palette to the light one inside `@media print`. The report catalog and its wording live in the
+client (`lib/reports.ts`), as alerts' wording does.
 
 ### CSV import is two-step, preview lives in memory
 `POST /transactions/import` parses and returns a preview with per-row flags (`is_parsable`, `is_duplicate`); `POST /transactions/import/confirm` commits only the selected rows. The preview is held in a process-local dict with a 15-minute TTL — **this breaks with more than one backend replica**. Move it to Redis before scaling out, not to a DB table.

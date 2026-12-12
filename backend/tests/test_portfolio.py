@@ -8,11 +8,13 @@ External price/rate lookups are always monkeypatched — these tests never
 hit Yahoo Finance, CoinGecko, or the real exchange-rate API.
 """
 
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 
 import pytest
 from fastapi.testclient import TestClient
+
+from app.services import asset_prices
 
 
 @pytest.fixture
@@ -547,6 +549,37 @@ def test_net_worth_converts_foreign_currency_holdings(
 
     # market_value (USD) 1500 * rate 0.90 -> 1350 in the user's EUR base currency
     assert Decimal(body["total_holdings_value"]) == Decimal("1350.00")
+
+
+def test_crypto_history_asks_coingecko_only_for_the_last_year(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A range reaching further back is refused whole (401), recent days included."""
+    requested: list[dict] = []
+
+    class _Response:
+        def raise_for_status(self) -> None:
+            pass
+
+        def json(self) -> dict:
+            return {"prices": [[1_767_225_600_000, 90000.0]]}  # 2026-01-01
+
+    def fake_get(url: str, params: dict, timeout: float) -> _Response:
+        requested.append(params)
+        return _Response()
+
+    monkeypatch.setattr(asset_prices.httpx, "get", fake_get)
+    today = date.today()
+
+    asset_prices._fetch_price_history_from_coingecko("BTC", date(2020, 1, 1), today)
+    start = date.fromtimestamp(int(requested[0]["from"]))
+    assert abs((start - (today - timedelta(days=364))).days) <= 1
+
+    # Entirely before the window: nothing to ask for.
+    assert asset_prices._fetch_price_history_from_coingecko(
+        "BTC", date(2020, 1, 1), date(2020, 12, 31)
+    ) == {}
+    assert len(requested) == 1
 
 
 def test_portfolio_history_returns_points(

@@ -17,9 +17,11 @@ Personal finance tracker, built in phases:
    invoices issued → collected, taxes and INPS on a cash basis, the bollo per quarter, F24
    deadlines and payments (paid or scheduled), the suggested provision rate, and the
    accounts/holdings the provision sits in
-7. **Credits** — spend fronted for other people (a dinner on your card, friends pay you back
-   in cash): `transactions.lent_amount` on the expense, `repays_transaction_id` on the income
-   that pays it back
+7. **Credits and returns** — spend fronted for other people (a dinner on your card, friends pay you back
+   in cash): `transactions.lent_amount` on the expense, `repayment_links` from the income that
+   pays it back to each credit it closes (one bank movement may settle several), with
+   `repayment_excess` or a written-off shortfall when it isn't exact;
+   returns on your own purchases are positive expenses with `refunds_transaction_id`
 8. **Alerts** — a banner on every page (`GET /alerts`): accounts that can't cover, or barely
    cover, what's scheduled to leave them; F24 lines and vehicle deadlines due within two weeks
 9. **Four pillars** — the plan reads as operating cash → emergency fund → planned expenses
@@ -137,7 +139,7 @@ funds a goal. A non-zero balance is **not** refused — it stays in the totals r
 silently vanishing; the UI warns instead.
 
 ### Every expense/income transaction has a category
-If no `category_id` is supplied, the backend assigns (creating on first use) a **"Varie"** category of the matching type. Applies to manual creation, CSV import, and PATCH that clears the category. `type: transfer` is exempt — a transfer between your own accounts isn't a categorizable spend. An income with `repays_transaction_id` (see Credits) falls back to **"Rimborsi"** instead of "Varie", and an F24's movement to **"Tasse"** (see P.IVA).
+If no `category_id` is supplied, the backend assigns (creating on first use) a **"Varie"** category of the matching type. Applies to manual creation, CSV import, and PATCH that clears the category. `type: transfer` is exempt — a transfer between your own accounts isn't a categorizable spend. A repayment (an income with `repayment_links`, see Credits) falls back to **"Rimborsi"** instead of "Varie", and an F24's movement to **"Tasse"** (see P.IVA).
 
 ### Refresh tokens are stored and rotated
 `refresh_tokens` holds a SHA-256 hash of each issued refresh token. `/auth/refresh` revokes the used token and issues a new pair, so a stolen refresh token is single-use. This is what makes `/auth/logout` a real revocation rather than a client-side forget.
@@ -195,7 +197,10 @@ May 2025 (salary, then final pay and TFR), on a P.IVA forfettaria from June 2025
 advances (computed on a small 2025) fall far short of 2026's taxes; a "Conto Tasse" provision
 source gets the suggested share of each collection and pays every F24 already due. The first year
 is lean: the ETF plan and transfers to savings pause and the savings account tops up the current
-one. A few dinners/holidays are fronted for friends (credits), the latest only partly repaid.
+one. A few dinners/holidays are fronted for friends (credits), the latest only partly repaid; one
+repayment is rounded up (excess), one falls short with the rest written off, and one
+transfer settles two credits at once. Two online orders
+are partly returned (resi).
 Crypto is bought only within the last ~355 days: CoinGecko's free tier refuses older history. It
 refuses `ENVIRONMENT=production`. Prices and FX come from the real providers through the normal
 cache services, because `asset_prices` / `exchange_rates` / `assets` are **shared by every user**:
@@ -490,27 +495,52 @@ the share paid on behalf of others. Two things follow, both in `services/credits
   waterfall rung. Cash is untouched by all this: balances always sum the real movements, so
   the dinner takes 100 out of the card and net worth only 25.
 
-The repayment is an `income` with `repays_transaction_id`. With no category chosen it files
+The repayment is an `income` with one `repayment_links` row per credit it closes (expense +
+amount), so a friend paying back three dinners with one transfer stays one row. With no category chosen it files
 itself under **"Rimborsi"** (`ownership.get_or_create_refunds_category`: an existing income
 category of that name is reused, a new one is created with `excluded_from_income_base`);
 linking an existing income moves it there unless the same edit picks a category, and unlinking
 moves it out of "Rimborsi" to "Varie", since that category is kept out of the income base. It
-moves cash and closes the credit but is **not income**: `income_total`, `income_by_category`, the summary and the invoice
-candidates all filter `repays_transaction_id IS NULL`, and net worth and spend don't change when
-it arrives. This is a different thing from the "Rimborsi" income category flagged
-`excluded_from_income_base`, which stays for money back from third parties (a returned
-purchase) that nobody fronted.
+moves cash and closes the credit but is **not income**: `income_total`, `income_by_category` and
+the summary count only its excess (see below), the invoice candidates filter
+`~credits.is_repayment()`, and net worth and spend don't change when it arrives. This is a
+different thing from the "Rimborsi" income category flagged `excluded_from_income_base`, which
+stays for money back from third parties that nobody fronted. A returned purchase now has its own
+model (see Returns).
 
 Rules, all in `routers/transactions.py` / `services/credits.py`: a repayment is positive, in the
 **same currency** as the expense (credit is valued at the expense's rate; a second conversion
-would be needed otherwise), dated no earlier than it, and the repayments of an expense can't
-exceed `lent_amount` (422). An expense with live repayments can't be deleted, have its
+would be needed otherwise), dated no earlier than it, and what the repayments of an expense close
+can't exceed `lent_amount` (422); these hold per link (`validate_repayment_links`), and the links
+add up to the amount minus the excess. An expense with live repayments can't be deleted, have its
 `lent_amount` cleared or lowered below what was repaid, or be moved after one (409). An income
 already collecting an invoice can't become a repayment, nor the reverse (409). A CSV-imported
-income becomes a repayment through PATCH `repays_transaction_id`. `repaid_amount` on an expense
-isn't a column: `attach_repaid` sets it per response, so every response with an expense must go
-through it. No "write-off": a credit that won't be paid is closed by lowering `lent_amount` down to
-what came back, which does change that month's spend, explicitly.
+income becomes a repayment through PATCH `repays` (`[]` turns it back). The API takes
+`repays: [{expense_id, amount}]`, or `repays_transaction_id` (+ `repayment_excess`) as shorthand
+for one credit; with a list the excess is derived and never sent. A PATCH of the amount alone
+keeps a single credit's excess and a multi-credit split (the excess follows). Neither
+`repaid_amount` on an expense nor `repays` on an income is a column: `attach_repaid` sets them per
+response, so every response with a transaction must go through it. Links are soft-deleted with
+their repayment (and when re-pointed) so retention purges them together.
+`transactions.repays_transaction_id` is the pre-links column, mapped as
+`legacy_repays_transaction_id`, read by nothing and cleared on every write of a row's links. It
+stays only for the deploy window. **The migration that drops it must first link any repayment
+that the old code wrote in that window.** A credit that won't be paid back is either written off from the repayment's month
+(the shortfall below) or closed by lowering `lent_amount` down to what came back. The latter
+changes the expense's month, explicitly.
+
+**Inexact repayments.** Over the open credits: the row keeps the whole bank movement and
+`repayment_excess` says how much of it is above the credits. That part is income, at the row's
+own frozen rate (`credits.income_counted_base()` + `counts_as_income()` in every income
+aggregate; the links' amounts in every sum against a credit). It lands in the repayment's
+category, so under an excluded "Rimborsi" it shows in the summary but stays out of the plan's
+base. The row is never split, so the bank's record stays one row. An excess is accepted only
+when every credit closes **exactly**. Raising `lent_amount` while one exists is a 409,
+and unlinking clears it. Under the open credit: `close_credit_shortfall` (on create or PATCH,
+write-only) runs `credits.close_shortfall`. That writes what is still open off as the user's
+own spend for each linked credit, in the repayment's month and on its account, through the
+in-kind offset pair below (cash doesn't move). The category is `shortfall_category_id`, or else
+each credit's own (the dinner's "Ristoranti", if still a live leaf), or "Varie".
 
 **Settled in kind** (the friend pays the *next* dinner instead of handing cash back):
 `POST /transactions/credit-offsets` → `credits.create_offset` writes, on one account and in one
@@ -526,6 +556,28 @@ and re-pointing the repayment are 409 (description and category stay free and ar
 Known limits: the two rows show in the account but not on the bank statement (they net to zero),
 one credit per offset, and if the user's share exceeds the open credit the amount is capped at
 it (what the user owes the friend isn't modelled: record that as a normal expense when paid).
+
+### Returns (resi): a positive expense, netted in the month the money comes back
+Part of the user's **own** purchase comes back (a return to a shop). It is an `expense` with a
+**positive** amount and `refunds_transaction_id` → the purchase (`services/refunds.py`). Every
+spend aggregate sums signed values, so it lowers the spend of the month it arrives in, in its
+category and necessity, without any query knowing about returns. Income aggregates filter
+`type = 'income'`, so it never shows there. The month of the return, not the purchase's: netting
+the original month would rewrite a closed one (the same choice as credits). A category can read
+negative in a month. Defaults: the purchase's category (if still a live leaf, else "Varie"),
+its necessity override, and "Reso: …" as description.
+
+Rules (422): positive, same currency, not before the purchase, and returns capped at the own
+share (`abs(amount) − lent_amount`). A return can't front for others (CHECK) or repay a credit (router
+too). The purchase can't be deleted, shrunk below what was returned, or moved after a return
+(409). The CSV import types the shop's refund as `income`: PATCH `refunds_transaction_id` turns
+it into an `expense` (amount, rate and date untouched; category → the purchase's), and unlinking
+turns it back into an income in "Varie". **This is the only edit that changes `type`.** A
+repayment, an offset leg or an invoice collection can't become a return (409).
+`refunded_amount` (not a column) is set by `attach_repaid` on every expense with a negative
+amount. The client shows a positive expense as incoming money (`amountKind`). This is a
+different thing from the "Rimborsi" income category kept out of the base, which remains for
+money that comes back without a purchase to point at.
 
 ### P.IVA forfettaria: cash basis, frozen years, two different debts
 Everything filters on `invoices.collected_on`, never the issue date: an invoice issued in

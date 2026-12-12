@@ -178,8 +178,16 @@ export interface Transaction {
   // much of it has come back. `repaid_amount` is null whenever `lent_amount` is.
   lent_amount: string | null
   repaid_amount: string | null
-  // Income that pays back an expense: cash, not income, in every total.
-  repays_transaction_id: string | null
+  // Income that pays back credits (empty otherwise), with how much goes to
+  // each: cash, not income, in every total — except `repayment_excess`, the
+  // part above the credits it closed.
+  repays: RepaymentLink[]
+  repayment_excess: string | null
+  // A return (reso): an expense with a positive amount pointing at the expense
+  // it gives part of back; it lowers the spend of the month it arrives in.
+  // `refunded_amount` is set on every expense with a negative amount.
+  refunds_transaction_id: string | null
+  refunded_amount: string | null
   // The other leg of a credit settled in kind (spend ↔ repayment), when there is one.
   offset_transaction_id: string | null
   // The other leg of a giroconto, when there is one. Null on every opening
@@ -189,6 +197,12 @@ export interface Transaction {
   counterpart_account_id: string | null
   created_at: string
   deleted_at: string | null
+}
+
+// One credit a repayment closes, and how much of it.
+export interface RepaymentLink {
+  expense_id: string
+  amount: string
 }
 
 export interface TransactionCreatePayload {
@@ -201,7 +215,14 @@ export interface TransactionCreatePayload {
   type: TransactionType
   necessity_level_override?: NecessityLevel | null
   lent_amount?: string | null
-  repays_transaction_id?: string | null
+  // The credits this income pays back. What the links leave of the amount is
+  // the excess (income), accepted only when every credit closes exactly.
+  repays?: RepaymentLink[] | null
+  // Repayment only: write off what stays open as the user's own spend.
+  close_credit_shortfall?: boolean
+  shortfall_category_id?: string | null
+  // type 'expense' with a positive amount: a return on that expense.
+  refunds_transaction_id?: string | null
 }
 
 // A credit settled in kind (the friend paid the next time): the backend writes
@@ -238,7 +259,13 @@ export interface TransactionUpdatePayload {
   necessity_level_override?: NecessityLevel | null
   // null clears it (refused while repayments exist).
   lent_amount?: string | null
-  repays_transaction_id?: string | null
+  // [] (or null) makes it a plain income again.
+  repays?: RepaymentLink[] | null
+  close_credit_shortfall?: boolean
+  shortfall_category_id?: string | null
+  // Linking an income makes it a return (an expense, still positive);
+  // null turns a return back into an income.
+  refunds_transaction_id?: string | null
 }
 
 export interface TransactionListParams {

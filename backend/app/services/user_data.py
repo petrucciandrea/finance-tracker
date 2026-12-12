@@ -45,6 +45,11 @@ OWNED_TABLES: list[tuple[str, str]] = [
     ("asset_transactions", _OF_ACCOUNTS),
     ("allocation_plans", _BY_USER),
     ("budgets", _BY_USER),
+    (
+        "repayment_links",
+        "repayment_transaction_id IN (SELECT t.id FROM transactions t "
+        "JOIN accounts a ON a.id = t.account_id WHERE a.user_id = :uid)",
+    ),
     ("transactions", _OF_ACCOUNTS),
     ("categories", _BY_USER),
     ("accounts", _BY_USER),

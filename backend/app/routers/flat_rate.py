@@ -557,7 +557,7 @@ def _linkable_transaction(db: Session, user: User, transaction_id: UUID) -> Tran
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Transaction not found")
     if transaction.type != "income":
         raise _unprocessable("Only an income movement can collect an invoice")
-    if credits_service.has_links(db, transaction.id):
+    if transaction.awaiting_credit or credits_service.has_links(db, transaction.id):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="This movement repays money fronted for others — it is not a client's payment",
@@ -622,6 +622,7 @@ def collection_candidates(
             Transaction.type == "income",
             # A repayment of money fronted for others isn't a client's payment.
             ~credits_service.is_repayment(),
+            Transaction.awaiting_credit.is_(False),
             Transaction.currency == service.CURRENCY,
             func.abs(Transaction.amount - total) <= _CANDIDATE_TOLERANCE,
             Transaction.date >= invoice.issue_date - before,

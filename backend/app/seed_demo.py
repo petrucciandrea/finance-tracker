@@ -363,6 +363,7 @@ class Seeder:
         *,
         excess: Decimal | None = None,
         write_off_rest: bool = False,
+        advances: tuple[Transaction | None, ...] = (),
     ) -> Transaction | None:
         """
         Pay for a group (the user's own share is total − lent), then the friends pay
@@ -377,6 +378,10 @@ class Seeder:
             return None
         expense = self._tx(account, day, -total, category, desc, "expense", lent_amount=lent)
         self.db.flush()
+        # Money the friends handed over before the spend (credits.settle_advances).
+        received = [a.id for a in advances if a is not None]
+        if received:
+            credits_service.settle_advances(self.db, self.user, expense, received)
         for index, (after, value, who) in enumerate(repayments):
             paid = day + timedelta(days=after)
             if paid > self.today:
@@ -394,6 +399,14 @@ class Seeder:
                     self.db, self.user, repayment, category_id=self.cat[category].id
                 )
         return expense
+
+    def advance(
+        self, account: str, day: date_ | None, value: Decimal, who: str
+    ) -> Transaction | None:
+        """Money handed over for a spend fronted for them that isn't made yet."""
+        if day is None:
+            return None
+        return self._tx(account, day, value, "Rimborsi", who, "income", awaiting_credit=True)
 
     def repay_together(
         self,
@@ -945,6 +958,23 @@ class Seeder:
         self.give_back(
             "revolut", at(2026, 11, 9), money(48), amazon, "Elettronica", "Reso Amazon"
         )
+        # Giulia pays for her theatre ticket before it is bought: an advance,
+        # then a repayment dated before its expense.
+        giulia = self.advance(
+            "revolut", at(2026, 11, 27), money(45), "Satispay da Giulia (teatro)"
+        )
+        self.front(
+            "revolut",
+            at(2026, 12, 2),
+            money(90),
+            money(45),
+            "Cinema e eventi",
+            "Biglietti teatro (anche per Giulia)",
+            [],
+            advances=(giulia,),
+        )
+        # Luca's share of Saturday's dinner, which hasn't happened yet: held for him.
+        self.advance("revolut", at(2026, 12, 9), money(30), "Satispay da Luca (cena di sabato)")
         # Recent, only partly paid back: an open credit in net worth.
         self.front(
             "revolut",

@@ -101,6 +101,20 @@ class TransactionType(str, Enum):
     transfer = "transfer"
 
 
+class TransactionKind(str, Enum):
+    """
+    What a movement *is* for the credits and returns models, beyond its
+    `type`: an `income` row may be a repayment or an advance (not income),
+    an `expense` row may be a return (spend given back).
+    """
+    income = "income"  # counts as income: no repayment or advance (an excess does)
+    lent = "lent"  # an expense with a share fronted for others
+    open_credit = "open_credit"  # ... with something still to come back
+    repayment = "repayment"
+    advance = "advance"  # money received ahead of its spend, not linked yet
+    refund = "refund"
+
+
 class TransactionSource(str, Enum):
     manual = "manual"
     import_ = "import"
@@ -455,6 +469,12 @@ class TransactionCreate(BaseModel):
     # credits.py), in `shortfall_category_id` or each credit's own category.
     close_credit_shortfall: bool = False
     shortfall_category_id: UUID | None = None
+    # Income only: money received ahead of a spend fronted for others that
+    # doesn't exist yet. Not income; a debt in net worth until linked.
+    awaiting_credit: bool = False
+    # Expense fronted for others only, write-only: advances already received
+    # to link to its credit, oldest first (see credits.settle_advances).
+    settle_advances: list[UUID] | None = None
     # Expense with a positive amount only: the expense of the user's this
     # returns part of (a reso). It lowers the spend of the month it arrives in.
     refunds_transaction_id: UUID | None = None
@@ -510,6 +530,9 @@ class TransactionUpdate(BaseModel):
     # Write-only, as on create: applied after the edit, not stored.
     close_credit_shortfall: bool | None = None
     shortfall_category_id: UUID | None = None
+    # As on create. Linking an advance (`repays`) clears `awaiting_credit` by itself.
+    awaiting_credit: bool | None = None
+    settle_advances: list[UUID] | None = None
     # Linking an income here turns it into a return (an expense with a positive
     # amount: a CSV import types it `income` by sign); unlinking turns it back.
     refunds_transaction_id: UUID | None = None
@@ -536,6 +559,8 @@ class Transaction(ORMBase):
     # any total, except `repayment_excess`, the part above the credits closed.
     repays: list[RepaymentLink] = []
     repayment_excess: Decimal | None = None
+    # Money received ahead of a spend not booked yet (not income, a debt).
+    awaiting_credit: bool = False
     # A return: an expense with a positive amount, pointing at the expense it
     # gives part of back. `refunded_amount` is set on every live expense with
     # a negative amount (0 when nothing came back), null otherwise.
@@ -560,6 +585,7 @@ class TransactionListParams(BaseModel):
     account_id: UUID | None = None
     currency: str | None = None
     type: TransactionType | None = None
+    kind: TransactionKind | None = None
     # Show a linked giroconto once, as its outgoing leg. Ignored when
     # filtering by account: there the leg on that account is the one to show.
     merge_transfer_legs: bool = False
@@ -1309,6 +1335,9 @@ class NetWorthSummary(BaseModel):
     # Money fronted for others and not yet paid back: part of net worth, never
     # of cash (it can't be spent until it comes back).
     total_credits_value: Decimal
+    # Money friends handed over ahead of a spend not made yet: held for them,
+    # so subtracted from net worth (the cash it sits in is already counted).
+    total_advances_value: Decimal
     accounts: list[AccountBalance]
     holdings: list[HoldingWithValue]
     physical_assets: list[PhysicalAssetWithValue]
@@ -1328,6 +1357,7 @@ class PortfolioHistoryPoint(BaseModel):
     total_cash_balance_base_currency: Decimal
     total_physical_assets_value_base_currency: Decimal
     total_credits_base_currency: Decimal
+    total_advances_base_currency: Decimal
     total_liabilities_base_currency: Decimal
     total_net_worth: Decimal
 

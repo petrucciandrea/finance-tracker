@@ -11,11 +11,11 @@ import { Field } from '@/components/ui/Field'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { useAccounts } from '@/hooks/useAccounts'
 import { useCategories } from '@/hooks/useCategories'
-import { useAllTransactions, useCreateTransaction, useCreateTransfer, useOpenCredits, useUpdateTransaction } from '@/hooks/useTransactions'
+import { useAdvances, useAllTransactions, useCreateTransaction, useCreateTransfer, useOpenCredits, useUpdateTransaction } from '@/hooks/useTransactions'
 import { apiErrorMessage } from '@/lib/apiError'
 import { NECESSITY_LABELS } from '@/lib/categories'
 import { formatAmount, toISODate, toNumber } from '@/lib/format'
-import { repaysOf } from '@/lib/transactions'
+import { isAdvance, repaysOf } from '@/lib/transactions'
 import type { NecessityLevel, Transaction, TransactionType } from '@/types'
 
 const TYPE_OPTIONS: { value: TransactionType; label: string }[] = [
@@ -46,8 +46,9 @@ const baseSchema = z.object({
   lent_enabled: z.boolean().optional(),
   lent_amount: z.string().optional(),
   // What a positive movement is: a plain income, a friend paying back money
-  // fronted for them, or a return on one of the user's own expenses.
-  income_kind: z.enum(['plain', 'repayment', 'refund']).optional(),
+  // fronted for them, money handed over ahead of such a spend, or a return on
+  // one of the user's own expenses.
+  income_kind: z.enum(['plain', 'repayment', 'advance', 'refund']).optional(),
   // Repayment under the credits: write the rest off as the user's own spend.
   // (Which credits it closes lives in component state: a list, not a field.)
   close_shortfall: z.boolean().optional(),
@@ -57,13 +58,21 @@ const baseSchema = z.object({
   refund_search: z.string().optional(),
 })
 
-type IncomeKind = 'plain' | 'repayment' | 'refund'
+type IncomeKind = 'plain' | 'repayment' | 'advance' | 'refund'
 
 const INCOME_KIND_OPTIONS: { value: IncomeKind; label: string }[] = [
   { value: 'plain', label: 'Entrata' },
-  { value: 'repayment', label: 'Rimborso di un credito' },
-  { value: 'refund', label: 'Reso di una spesa' },
+  { value: 'repayment', label: 'Rimborso' },
+  { value: 'advance', label: 'Anticipo' },
+  { value: 'refund', label: 'Reso' },
 ]
+
+const INCOME_KIND_HINTS: Record<IncomeKind, string> = {
+  plain: 'Conta come entrata.',
+  repayment: 'Ti restituiscono soldi che hai anticipato per loro: chiude il credito, non è un’entrata.',
+  advance: 'Ti danno i soldi per una spesa che farai per loro: non è un’entrata, resta un debito verso di loro finché non registri la spesa e lo colleghi.',
+  refund: 'Ti tornano soldi di una tua spesa (un reso): abbassa la spesa, non è un’entrata.',
+}
 
 // Two decimals: what a form compares is what a person typed.
 function round2(value: number): number {
@@ -156,7 +165,13 @@ function initialValues(transaction?: Transaction | null): FormValues {
       necessity_level_override: transaction.necessity_level_override ?? '',
       lent_enabled: transaction.lent_amount !== null,
       lent_amount: transaction.lent_amount !== null ? String(Number(transaction.lent_amount)) : '',
-      income_kind: transaction.refunds_transaction_id ? 'refund' : repaysOf(transaction).length > 0 ? 'repayment' : 'plain',
+      income_kind: transaction.refunds_transaction_id
+        ? 'refund'
+        : repaysOf(transaction).length > 0
+          ? 'repayment'
+          : isAdvance(transaction)
+            ? 'advance'
+            : 'plain',
       close_shortfall: false,
       shortfall_category_id: '',
       refunds_transaction_id: transaction.refunds_transaction_id ?? '',
@@ -215,7 +230,8 @@ function TransactionForm({ transaction, onDone }: { transaction?: Transaction | 
   // stored as an expense (still positive), so an existing one is edited here too.
   const isRefundRow = !!transaction?.refunds_transaction_id
   const canChooseKind = editing ? transaction.type === 'income' || isRefundRow : type === 'income'
-  const kindOptions = isRefundRow ? INCOME_KIND_OPTIONS.filter((o) => o.value !== 'repayment') : INCOME_KIND_OPTIONS
+  // A return is the user's own money back: it can't become money of others.
+  const kindOptions = isRefundRow ? INCOME_KIND_OPTIONS.filter((o) => o.value !== 'repayment' && o.value !== 'advance') : INCOME_KIND_OPTIONS
   const isRefund = canChooseKind && incomeKind === 'refund'
   // What the row will be once saved: the type control for everything else.
   const effectiveType: TransactionType = canChooseKind ? (isRefund ? 'expense' : 'income') : type
@@ -250,6 +266,7 @@ function TransactionForm({ transaction, onDone }: { transaction?: Transaction | 
   const selectedRows = allCreditRows.filter((r) => selected.includes(r.id))
   const typedAmount = parseAmount(amountValue)
   const isRepaymentKind = effectiveType === 'income' && incomeKind === 'repayment'
+  const isAdvanceKind = effectiveType === 'income' && incomeKind === 'advance'
   const isRepayment = isRepaymentKind && selectedRows.length > 0
   const autoSplit = distribute(typedAmount, selectedRows)
   const linkAmounts: Record<string, number> = manual
@@ -293,6 +310,31 @@ function TransactionForm({ transaction, onDone }: { transaction?: Transaction | 
     const base = manual ?? Object.fromEntries(selectedRows.map((r) => [r.id, String(autoSplit[r.id] ?? 0)]))
     setManual({ ...base, [id]: value })
   }
+
+  // An expense fronted for others can take advances already received: picked
+  // here, linked oldest first by the backend in the same commit.
+  const takesAdvances = effectiveType === 'expense' && !isRefund && !!lentEnabled
+  const { data: pendingAdvances } = useAdvances(takesAdvances)
+  const [settleIds, setSettleIds] = useState<string[]>([])
+  const advanceCandidates = (pendingAdvances ?? []).filter((a) => !currencyValue || a.currency === currencyValue.toUpperCase())
+  const pickedAdvances = advanceCandidates.filter((a) => settleIds.includes(a.id)).sort((a, b) => a.date.localeCompare(b.date))
+  const advancesTotal = round2(pickedAdvances.reduce((sum, a) => sum + toNumber(a.amount), 0))
+  // What the credit can still take: the fronted share, less what already came
+  // back when editing.
+  const creditRoom = round2(parseAmount(lentAmount) - (transaction ? toNumber(transaction.repaid_amount) : 0))
+  // Oldest first, as the backend links them: one that finds the credit closed is refused.
+  let advanceProblem: string | null = null
+  {
+    let left = creditRoom
+    for (const a of pickedAdvances) {
+      if (!(left > 0)) {
+        advanceProblem = `«${a.description || 'Anticipo'}» non serve: il credito è già coperto dagli anticipi più vecchi`
+        break
+      }
+      left = round2(left - toNumber(a.amount))
+    }
+  }
+  const advancesExcess = pickedAdvances.length > 0 && Number.isFinite(creditRoom) && advancesTotal > creditRoom ? round2(advancesTotal - creditRoom) : 0
 
   // Returns: the user's own expenses of the last year that still have
   // something to give back, in the movement's currency.
@@ -340,6 +382,9 @@ function TransactionForm({ transaction, onDone }: { transaction?: Transaction | 
       setShowCreditProblem(true)
       return
     }
+    if (takesAdvances && advanceProblem) return
+    const settle = takesAdvances && settleIds.length > 0 ? { settle_advances: settleIds } : {}
+    const wasAdvance = !!transaction && isAdvance(transaction)
     // What the links leave of the amount is the excess: the backend derives it.
     const repays = isRepayment ? linked.map((r) => ({ expense_id: r.id, amount: String(linkAmounts[r.id]) })) : null
     const refunds = isRefund && values.refunds_transaction_id ? values.refunds_transaction_id : null
@@ -363,7 +408,7 @@ function TransactionForm({ transaction, onDone }: { transaction?: Transaction | 
             // Same when it stops being one and the category is still the one it was
             // given: the backend then moves it out of "Rimborsi" (kept out of the
             // income base) into "Varie".
-            ...(repays || (wasRepayment && (values.category_id || null) === transaction.category_id)
+            ...(repays || isAdvanceKind || ((wasRepayment || wasAdvance) && (values.category_id || null) === transaction.category_id)
               ? {}
               : { category_id: values.category_id || null }),
             ...(transaction.type === 'expense' && (transaction.lent_amount === null ? null : Number(transaction.lent_amount)) !== (lent === null ? null : Number(lent))
@@ -373,6 +418,8 @@ function TransactionForm({ transaction, onDone }: { transaction?: Transaction | 
             // amount alone the backend would keep the old excess.
             ...(transaction.type === 'income' && (linksChanged || (repays && Number(transaction.amount) !== Number(amount))) ? { repays: repays ?? [] } : {}),
             ...shortfallFields,
+            ...(transaction.type === 'income' && wasAdvance !== isAdvanceKind ? { awaiting_credit: isAdvanceKind } : {}),
+            ...settle,
             ...((transaction.refunds_transaction_id ?? null) !== refunds ? { refunds_transaction_id: refunds } : {}),
             // Only send what changed: touching amount/date recomputes the frozen
             // rate, and on a paired giroconto leg it's a 409.
@@ -395,7 +442,7 @@ function TransactionForm({ transaction, onDone }: { transaction?: Transaction | 
       } else {
         await createTransaction.mutateAsync({
           account_id: values.account_id,
-          category_id: repays ? null : values.category_id || null, // a repayment gets "Rimborsi"
+          category_id: repays || isAdvanceKind ? null : values.category_id || null, // these get "Rimborsi"
           amount,
           currency: values.currency.toUpperCase(),
           date: values.date,
@@ -404,6 +451,8 @@ function TransactionForm({ transaction, onDone }: { transaction?: Transaction | 
           necessity_level_override: override,
           ...(lent !== null ? { lent_amount: lent } : {}),
           ...(repays !== null ? { repays } : {}),
+          ...(isAdvanceKind ? { awaiting_credit: true } : {}),
+          ...settle,
           ...shortfallFields,
           ...(refunds !== null ? { refunds_transaction_id: refunds } : {}),
         })
@@ -505,7 +554,7 @@ function TransactionForm({ transaction, onDone }: { transaction?: Transaction | 
 
         {/* Optional on a transfer, and no "Varie" fallback: it only organises
             giroconti, it never counts as spend. */}
-        {!isRepayment && (
+        {!isRepayment && !isAdvanceKind && (
           <Field
             label="Categoria"
             htmlFor="tx-category"
@@ -569,6 +618,39 @@ function TransactionForm({ transaction, onDone }: { transaction?: Transaction | 
                 />
               </Field>
             )}
+            {lentEnabled && advanceCandidates.length > 0 && (
+              <div className="flex flex-col gap-2">
+                <span className="text-[14px] font-bold text-ink">Ti hanno già dato dei soldi in anticipo?</span>
+                <ul className="flex max-h-48 flex-col overflow-y-auto rounded-lg border border-line" aria-describedby="tx-advances-msg">
+                  {advanceCandidates.map((a) => (
+                    <li key={a.id} className="flex items-center gap-3 border-b border-line px-3 py-2 last:border-b-0">
+                      <input
+                        id={`tx-advance-${a.id}`}
+                        type="checkbox"
+                        className="h-4 w-4 shrink-0"
+                        checked={settleIds.includes(a.id)}
+                        onChange={() => setSettleIds((ids) => (ids.includes(a.id) ? ids.filter((id) => id !== a.id) : [...ids, a.id]))}
+                      />
+                      <label htmlFor={`tx-advance-${a.id}`} className="min-w-0 flex-1 cursor-pointer">
+                        <span className="block truncate text-[14px] font-bold text-ink">{a.description || 'Anticipo'}</span>
+                        <span className="block text-[12px] text-ink-3">{`${a.date} · ${formatAmount(a.amount, a.currency)} ${a.currency}`}</span>
+                      </label>
+                    </li>
+                  ))}
+                </ul>
+                {advanceProblem ? (
+                  <p id="tx-advances-msg" role="alert" className="text-[13px] font-bold text-neg">
+                    ✕ {advanceProblem}
+                  </p>
+                ) : (
+                  <p id="tx-advances-msg" className="text-[13px] text-ink-3">
+                    {advancesExcess > 0
+                      ? `Gli anticipi superano la quota di ${formatAmount(advancesExcess, currencyValue || undefined)}: il credito si chiude e quella differenza conta come entrata extra.`
+                      : 'Quelli che spunti diventano rimborsi di questa spesa e chiudono il credito, per quanto coprono.'}
+                  </p>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -588,6 +670,7 @@ function TransactionForm({ transaction, onDone }: { transaction?: Transaction | 
                 setValue('category_id', '')
               }}
             />
+            <p className="mt-1.5 text-[13px] text-ink-3">{INCOME_KIND_HINTS[incomeKind]}</p>
           </div>
         )}
 

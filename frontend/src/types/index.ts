@@ -183,6 +183,9 @@ export interface Transaction {
   // part above the credits it closed.
   repays: RepaymentLink[]
   repayment_excess: string | null
+  // Money received ahead of a spend fronted for others that isn't booked yet:
+  // not income, a debt in net worth until linked (then it is a repayment).
+  awaiting_credit: boolean
   // A return (reso): an expense with a positive amount pointing at the expense
   // it gives part of back; it lowers the spend of the month it arrives in.
   // `refunded_amount` is set on every expense with a negative amount.
@@ -218,6 +221,10 @@ export interface TransactionCreatePayload {
   // The credits this income pays back. What the links leave of the amount is
   // the excess (income), accepted only when every credit closes exactly.
   repays?: RepaymentLink[] | null
+  // Income: money received for a spend not made yet (an advance).
+  awaiting_credit?: boolean
+  // Expense fronted for others: advances already received that pay it back.
+  settle_advances?: string[] | null
   // Repayment only: write off what stays open as the user's own spend.
   close_credit_shortfall?: boolean
   shortfall_category_id?: string | null
@@ -261,12 +268,18 @@ export interface TransactionUpdatePayload {
   lent_amount?: string | null
   // [] (or null) makes it a plain income again.
   repays?: RepaymentLink[] | null
+  awaiting_credit?: boolean
+  settle_advances?: string[] | null
   close_credit_shortfall?: boolean
   shortfall_category_id?: string | null
   // Linking an income makes it a return (an expense, still positive);
   // null turns a return back into an income.
   refunds_transaction_id?: string | null
 }
+
+// What a movement is for credits and returns, beyond its type: an income may
+// be a repayment or an advance (not income), an expense may be a return.
+export type TransactionKind = 'income' | 'lent' | 'open_credit' | 'repayment' | 'advance' | 'refund'
 
 export interface TransactionListParams {
   page?: number
@@ -277,6 +290,7 @@ export interface TransactionListParams {
   account_id?: string
   currency?: string
   type?: TransactionType
+  kind?: TransactionKind
   // One row per linked giroconto (its outgoing leg); ignored with account_id.
   merge_transfer_legs?: boolean
 }
@@ -489,6 +503,8 @@ export interface NetWorthSummary {
   total_tax_credit: string
   // Money fronted for others and not yet paid back: in net worth, never in cash.
   total_credits_value: string
+  // Money friends handed over for a spend not made yet: subtracted from net worth.
+  total_advances_value: string
   accounts: AccountBalance[]
   holdings: HoldingWithValue[]
   physical_assets: PhysicalAssetWithValue[]
@@ -500,6 +516,7 @@ export interface PortfolioHistoryPoint {
   total_cash_balance_base_currency: string
   total_physical_assets_value_base_currency: string
   total_credits_base_currency: string
+  total_advances_base_currency: string
   total_liabilities_base_currency: string
   total_net_worth: string
 }

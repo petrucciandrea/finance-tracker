@@ -15,6 +15,12 @@ closes (a friend may pay back several dinners at once, in one bank movement,
 kept as one row). It moves cash and closes the credits; it is not income, so
 every income aggregate leaves it out.
 
+Money can also come *before* the spend (a friend pays today for next week's
+dinner): an income `awaiting_credit` is an advance, not income and, in net
+worth, a debt toward the friend until it is linked to the expense. A repayment
+may therefore be dated before its expense; until the expense date the ledger
+reads that money as held for others, not as a credit closed.
+
 Repayments are rarely exact. One that is a little *over* the open credits keeps
 the whole bank movement on one row and records the part above them as
 `repayment_excess`: that part is income, the rest closes the credits. One that
@@ -31,7 +37,7 @@ from typing import Any
 from uuid import UUID
 
 from fastapi import HTTPException, status
-from sqlalchemy import exists, func
+from sqlalchemy import exists, func, select
 from sqlalchemy.orm import Session, aliased
 
 from app.models import Account, RepaymentLink, Transaction, User
@@ -73,6 +79,42 @@ def is_repayment(transaction: Any = Transaction) -> Any:
     )
 
 
+def closed_amount(expense: Any = Transaction) -> Any:
+    """SQL scalar: what live repayments have closed on `expense` (0 if nothing)."""
+    repayment = aliased(Transaction)
+    return (
+        select(func.coalesce(func.sum(RepaymentLink.amount), 0))
+        .join(repayment, repayment.id == RepaymentLink.repayment_transaction_id)
+        .where(
+            RepaymentLink.expense_transaction_id == expense.id,
+            RepaymentLink.deleted_at.is_(None),
+            repayment.deleted_at.is_(None),
+        )
+        .scalar_subquery()
+    )
+
+
+def kind_filter(kind: str) -> Any:
+    """SQL filter for a `TransactionKind` value (see the schema)."""
+    if kind == "income":
+        return (Transaction.type == "income") & counts_as_income()
+    if kind == "lent":
+        return (Transaction.type == "expense") & Transaction.lent_amount.isnot(None)
+    if kind == "open_credit":
+        return (
+            (Transaction.type == "expense")
+            & Transaction.lent_amount.isnot(None)
+            & (Transaction.lent_amount > closed_amount())
+        )
+    if kind == "repayment":
+        return (Transaction.type == "income") & is_repayment()
+    if kind == "advance":
+        return Transaction.awaiting_credit.is_(True)
+    if kind == "refund":
+        return Transaction.refunds_transaction_id.isnot(None)
+    raise ValueError(kind)
+
+
 def income_counted_base() -> Any:
     """
     SQL expression: what an income row adds to income, in base currency. A
@@ -91,8 +133,13 @@ def income_counted_base() -> Any:
 
 
 def counts_as_income() -> Any:
-    """SQL filter: an income row that contributes something to income."""
-    return ~is_repayment() | Transaction.repayment_excess.isnot(None)
+    """
+    SQL filter: an income row that contributes something to income. Neither a
+    repayment (save its excess) nor an advance waiting for its credit is.
+    """
+    return (
+        ~is_repayment() & Transaction.awaiting_credit.is_(False)
+    ) | Transaction.repayment_excess.isnot(None)
 
 
 def _live_links() -> tuple[Any, Any]:
@@ -175,6 +222,9 @@ def set_links(db: Session, repayment: Transaction, links: Links) -> None:
     # The pre-links column must not keep pointing anywhere once the links say
     # something else (see the model).
     repayment.legacy_repays_transaction_id = None
+    if links:
+        # An advance that found its credit is an ordinary repayment from now on.
+        repayment.awaiting_credit = False
     db.flush()
 
 
@@ -243,6 +293,23 @@ def open_credit_expenses(db: Session, user: User) -> list[Transaction]:
     return open_ones
 
 
+def pending_advances(db: Session, user: User) -> list[Transaction]:
+    """Money received ahead of a spend that isn't linked to one yet, oldest first."""
+    advances = (
+        db.query(Transaction)
+        .join(Account, Account.id == Transaction.account_id)
+        .filter(
+            Account.user_id == user.id,
+            Transaction.deleted_at.is_(None),
+            Transaction.awaiting_credit.is_(True),
+        )
+        .order_by(Transaction.date, Transaction.created_at)
+        .all()
+    )
+    attach_repaid(db, advances)
+    return advances
+
+
 # ---------------------------------------------------------------------------
 # Rules for writing
 # ---------------------------------------------------------------------------
@@ -278,7 +345,6 @@ def validate_repayment_links(
     links: Links,
     amount: Decimal,
     currency: str,
-    on_date: date_,
     exclude_id: UUID | None = None,
 ) -> Decimal | None:
     """
@@ -289,7 +355,8 @@ def validate_repayment_links(
     rate, and a repayment in another currency would need a second conversion
     to know how much of the credit it closes (same constraint as giroconti).
     `exclude_id` is the repayment being edited, so it isn't counted twice
-    against the caps.
+    against the caps. Any date: money handed over ahead of the spend is a
+    repayment dated before its expense (see the module docstring).
 
     An excess is accepted only when every credit closes *exactly*: money above
     a credit still partly open would simply be more repayment, and an excess
@@ -321,10 +388,6 @@ def validate_repayment_links(
                 f"A repayment must be in the currency of {label} "
                 f"({expense.currency}, not {currency})"
             )
-        if on_date < expense.date:
-            raise _unprocessable(
-                f"A repayment cannot be dated before the expense it pays back ({label})"
-            )
         assert expense.lent_amount is not None  # _get_credit_expense checked it
         still_open = expense.lent_amount - already.get(expense.id, Decimal("0"))
         if link_amount > still_open:
@@ -348,7 +411,6 @@ def validate_repayment(
     expense_id: UUID,
     amount: Decimal,
     currency: str,
-    on_date: date_,
     exclude_id: UUID | None = None,
     excess: Decimal | None = None,
 ) -> Transaction:
@@ -364,7 +426,6 @@ def validate_repayment(
         links=[(expense_id, amount - (excess or Decimal("0")))],
         amount=amount,
         currency=currency,
-        on_date=on_date,
         exclude_id=exclude_id,
     )
     return _get_credit_expense(db, user, expense_id)
@@ -429,6 +490,60 @@ def close_shortfall(
     return pairs
 
 
+def settle_advances(
+    db: Session, user: User, expense: Transaction, advance_ids: Sequence[UUID]
+) -> None:
+    """
+    Link advances already received to the credit of `expense`, oldest first:
+    each becomes a repayment of it. One the credit can't take whole closes it
+    and keeps the rest as its excess (income), as any repayment above its
+    credit would; one that finds the credit already closed is refused (422).
+    Flushes, doesn't commit.
+    """
+    if len(set(advance_ids)) != len(advance_ids):
+        raise _unprocessable("An advance appears twice")
+    if expense.lent_amount is None:
+        raise _unprocessable("Only an expense fronted for others can take advances")
+    db.flush()  # the expense (new, or with its new lent_amount) must be visible
+    advances = (
+        db.query(Transaction)
+        .join(Account, Account.id == Transaction.account_id)
+        .filter(
+            Transaction.id.in_(advance_ids),
+            Account.user_id == user.id,
+            Transaction.deleted_at.is_(None),
+        )
+        .order_by(Transaction.date, Transaction.created_at)
+        .all()
+    )
+    if len(advances) != len(advance_ids):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Advance not found")
+    for advance in advances:
+        if not advance.awaiting_credit:
+            raise _unprocessable(
+                f"«{advance.description or 'This income'}» is not an advance waiting for a credit"
+            )
+        still_open = open_credit_of(db, expense)
+        if still_open <= 0:
+            raise _unprocessable(
+                f"The credit is already closed: «{advance.description or 'the advance'}» "
+                "has nothing left to pay back"
+            )
+        closed = min(advance.amount, still_open)
+        # Before the excess: the row may never hold both (CHECK, checked at
+        # every flush the queries below trigger).
+        advance.awaiting_credit = False
+        advance.repayment_excess = validate_repayment_links(
+            db,
+            user,
+            links=[(expense.id, closed)],
+            amount=advance.amount,
+            currency=advance.currency,
+            exclude_id=advance.id,
+        )
+        set_links(db, advance, [(expense.id, closed)])
+
+
 def create_offset(
     db: Session,
     user: User,
@@ -458,7 +573,6 @@ def create_offset(
         expense_id=credit_expense_id,
         amount=amount,
         currency=account.currency,
-        on_date=on_date,
     )
     ensure_account_open_on(account, on_date)
 
@@ -559,18 +673,6 @@ def _links_to(db: Session, expense_id: UUID) -> Any:
     ), repayment
 
 
-def ensure_date_precedes_repayments(db: Session, expense: Transaction, new_date: date_) -> None:
-    """Moving an expense after a repayment would put the money back before it was spent — 409."""
-    query, repayment = _links_to(db, expense.id)
-    earliest = query.with_entities(func.min(repayment.date)).scalar()
-    if earliest is not None and new_date > earliest:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"A repayment is dated {earliest.isoformat()} — "
-            "the expense cannot be moved after it",
-        )
-
-
 def _has_repayment_with_excess(db: Session, expense_id: UUID) -> bool:
     query, repayment = _links_to(db, expense_id)
     return query.filter(repayment.repayment_excess.isnot(None)).first() is not None
@@ -588,28 +690,40 @@ def has_live_repayments(db: Session, expense_id: UUID) -> bool:
 @dataclass
 class CreditLedger:
     """
-    Every fronted amount and every repayment, in base currency at the
-    expense's frozen rate, so the credit can be read as of any date without
-    a query per date (the history chart samples dozens).
+    Every fronted amount, every repayment and every advance still waiting for
+    its credit, in base currency, so the credits can be read as of any date
+    without a query per date (the history chart samples dozens).
+
+    Netted per expense: money that came back before the expense was booked is
+    held for the friend until then, a debt, never a credit closed early.
     """
 
-    lent: list[tuple[date_, Decimal]] = field(default_factory=list)
-    repaid: list[tuple[date_, Decimal]] = field(default_factory=list)
+    lent: list[tuple[UUID, date_, Decimal]] = field(default_factory=list)
+    repaid: list[tuple[UUID, date_, Decimal]] = field(default_factory=list)
+    advances: list[tuple[date_, Decimal]] = field(default_factory=list)
+
+    def split_on(self, on_date: date_) -> tuple[Decimal, Decimal]:
+        """(credits, advances held) on `on_date`, both ≥ 0."""
+        per_expense: dict[UUID, Decimal] = {}
+        for expense_id, day, value in self.lent:
+            if day <= on_date:
+                per_expense[expense_id] = per_expense.get(expense_id, Decimal("0")) + value
+        for expense_id, day, value in self.repaid:
+            if day <= on_date:
+                per_expense[expense_id] = per_expense.get(expense_id, Decimal("0")) - value
+        credits = sum((v for v in per_expense.values() if v > 0), Decimal("0"))
+        held = sum((-v for v in per_expense.values() if v < 0), Decimal("0"))
+        held += sum((v for day, v in self.advances if day <= on_date), Decimal("0"))
+        return credits, held
 
     def value_on(self, on_date: date_) -> Decimal:
-        lent = sum((v for d, v in self.lent if d <= on_date), Decimal("0"))
-        repaid = sum((v for d, v in self.repaid if d <= on_date), Decimal("0"))
-        # Never negative: validate_repayment keeps repayments under the
-        # fronted amount, so this only guards a hand-edited row.
-        return max(Decimal("0"), lent - repaid)
+        return self.split_on(on_date)[0]
 
 
 def load_credit_ledger(db: Session, user: User) -> CreditLedger:
     expense = aliased(Transaction)
     lent_rows = (
-        db.query(
-            expense.date, expense.lent_amount * expense.exchange_rate
-        )
+        db.query(expense.id, expense.date, expense.lent_amount * expense.exchange_rate)
         .join(Account, Account.id == expense.account_id)
         .filter(
             Account.user_id == user.id,
@@ -621,7 +735,9 @@ def load_credit_ledger(db: Session, user: User) -> CreditLedger:
         .all()
     )
     repaid_rows = (
-        db.query(Transaction.date, RepaymentLink.amount * expense.exchange_rate)
+        db.query(
+            expense.id, Transaction.date, RepaymentLink.amount * expense.exchange_rate
+        )
         .join(RepaymentLink, RepaymentLink.repayment_transaction_id == Transaction.id)
         .join(expense, expense.id == RepaymentLink.expense_transaction_id)
         .join(Account, Account.id == expense.account_id)
@@ -634,7 +750,20 @@ def load_credit_ledger(db: Session, user: User) -> CreditLedger:
         )
         .all()
     )
+    # An advance is valued at its own frozen rate: there is no expense yet.
+    advance_rows = (
+        db.query(Transaction.date, Transaction.amount_base_currency)
+        .join(Account, Account.id == Transaction.account_id)
+        .filter(
+            Account.user_id == user.id,
+            Account.deleted_at.is_(None),
+            Transaction.deleted_at.is_(None),
+            Transaction.awaiting_credit.is_(True),
+        )
+        .all()
+    )
     return CreditLedger(
-        lent=[(row[0], Decimal(str(row[1]))) for row in lent_rows],
-        repaid=[(row[0], Decimal(str(row[1]))) for row in repaid_rows],
+        lent=[(row[0], row[1], Decimal(str(row[2]))) for row in lent_rows],
+        repaid=[(row[0], row[1], Decimal(str(row[2]))) for row in repaid_rows],
+        advances=[(row[0], Decimal(str(row[1]))) for row in advance_rows],
     )

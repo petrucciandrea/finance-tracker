@@ -115,6 +115,29 @@ def _links_from_list(repays: list[dict[str, Any]] | None, excess_given: bool) ->
     return [(link["expense_id"], link["amount"]) for link in repays or []]
 
 
+def _validate_advance_fields(transaction_type: str, *, repays: bool, refunds: bool) -> None:
+    """
+    An advance is money for a credit that doesn't exist yet: an income, and
+    neither a repayment already (it would have its credit) nor a return.
+    """
+    if transaction_type != "income":
+        raise _unprocessable("Only an income can be an advance")
+    if repays:
+        raise _unprocessable(
+            "An advance has no credit yet: link it to the expense instead of marking it"
+        )
+    if refunds:
+        raise _unprocessable("A return cannot be an advance")
+
+
+def _collected_invoice(db: Session, transaction_id: UUID) -> Invoice | None:
+    return (
+        db.query(Invoice)
+        .filter(Invoice.transaction_id == transaction_id, Invoice.deleted_at.is_(None))
+        .first()
+    )
+
+
 def _validate_repayment_extras(is_repayment: bool, excess: object, close_shortfall: object) -> None:
     """
     An excess and a write-off of the shortfall only mean something on a
@@ -367,6 +390,8 @@ def _apply_credit_rules(
         bool(requested.get("repays") or requested.get("repays_transaction_id")),
     )
 
+    if update_data.get("awaiting_credit") and transaction.type != "income":
+        raise _unprocessable("Only an income can be an advance")
     if transaction.type == "expense":
         _validate_repayment_extras(False, update_data.get("repayment_excess"), False)
         if not set(update_data) & {"amount", "lent_amount", "date"}:
@@ -376,8 +401,6 @@ def _apply_credit_rules(
         credits_service.ensure_expense_keeps_covering_repayments(
             db, transaction, new_amount=new_amount, new_lent_amount=new_lent
         )
-        if "date" in update_data:
-            credits_service.ensure_date_precedes_repayments(db, transaction, update_data["date"])
         return None
 
     if transaction.type != "income":
@@ -394,6 +417,13 @@ def _apply_credit_rules(
         )
 
     new_links = _resolve_links(transaction, update_data, requested, current)
+    _apply_advance_flag(
+        db,
+        user,
+        transaction,
+        update_data,
+        repays_after=bool(new_links if new_links is not None else current),
+    )
     _validate_repayment_extras(
         bool(new_links if new_links is not None else current),
         update_data.get("repayment_excess"),
@@ -418,11 +448,7 @@ def _apply_credit_rules(
         return []
 
     if not current:
-        invoice = (
-            db.query(Invoice)
-            .filter(Invoice.transaction_id == transaction.id, Invoice.deleted_at.is_(None))
-            .first()
-        )
+        invoice = _collected_invoice(db, transaction.id)
         if invoice is not None:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -440,10 +466,69 @@ def _apply_credit_rules(
         links=new_links,
         amount=update_data.get("amount", transaction.amount),
         currency=transaction.currency,
-        on_date=update_data.get("date", transaction.date),
         exclude_id=transaction.id,
     )
     return None if new_links == current else new_links
+
+
+def _apply_advance_flag(
+    db: Session,
+    user: User,
+    transaction: Transaction,
+    update_data: dict[str, Any],
+    *,
+    repays_after: bool,
+) -> None:
+    """
+    PATCH of `awaiting_credit` on an income. Marking files the row under
+    "Rimborsi" (it is that money, early) unless the same edit picks a category;
+    unmarking a row that stays a plain income moves it out to "Varie", as
+    unlinking a repayment does. Linking it to a credit clears the flag by
+    itself (credits.set_links), so a request to keep it would contradict.
+    """
+    if "awaiting_credit" not in update_data:
+        if repays_after and transaction.awaiting_credit:
+            # Linked to its credit: an ordinary repayment from now on. Cleared
+            # here, not only in set_links, so the row never holds an excess and
+            # the flag together (the CHECK refuses that, even mid-flush).
+            update_data["awaiting_credit"] = False
+        return
+    # Explicit null reads as "not an advance": the column is NOT NULL.
+    marking = bool(update_data["awaiting_credit"])
+    update_data["awaiting_credit"] = marking
+    if marking and repays_after:
+        raise _unprocessable(
+            "An advance has no credit yet: link it to the expense instead of marking it"
+        )
+    if marking == transaction.awaiting_credit:
+        return
+    if marking:
+        if transaction.offset_transaction_id is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This repayment settles a credit in kind — it cannot be an advance",
+            )
+        _validate_advance_fields(
+            update_data.get("type", transaction.type),
+            repays=repays_after,
+            refunds=update_data.get("refunds_transaction_id", transaction.refunds_transaction_id)
+            is not None,
+        )
+        invoice = _collected_invoice(db, transaction.id)
+        if invoice is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"This movement collects the invoice to «{invoice.client}» — "
+                "it is not an advance",
+            )
+        if "category_id" not in update_data:
+            update_data["category_id"] = get_or_create_refunds_category(db, user).id
+    elif not repays_after and "category_id" not in update_data:
+        category = transaction.category
+        if category is None or (
+            category.type == "income" and category.name == REFUNDS_CATEGORY_NAME
+        ):
+            update_data["category_id"] = get_or_create_misc_category(db, user, "income").id
 
 
 def _apply_refund_link(
@@ -573,6 +658,8 @@ def list_transactions(
         query = query.filter(Transaction.currency == params.currency)
     if params.type:
         query = query.filter(Transaction.type == params.type.value)
+    if params.kind:
+        query = query.filter(credits_service.kind_filter(params.kind.value))
     if params.merge_transfer_legs and not params.account_id:
         # Drop the incoming leg (the positive one) of each linked pair. Done
         # in SQL rather than by the client so pagination counts stay right.
@@ -627,6 +714,14 @@ def create_transaction(
     _validate_repayment_extras(
         bool(links), payload.repayment_excess, payload.close_credit_shortfall
     )
+    if payload.awaiting_credit:
+        _validate_advance_fields(
+            payload.type.value,
+            repays=bool(links),
+            refunds=payload.refunds_transaction_id is not None,
+        )
+    if payload.settle_advances and (payload.type != "expense" or payload.lent_amount is None):
+        raise _unprocessable("Only an expense fronted for others can take advances")
     if payload.lent_amount is not None and payload.lent_amount > abs(payload.amount):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -648,7 +743,6 @@ def create_transaction(
             links=links,
             amount=payload.amount,
             currency=payload.currency,
-            on_date=payload.date,
         )
         # The excess of an explicit split is derived: check the pairing again.
         _validate_repayment_extras(True, excess, payload.close_credit_shortfall)
@@ -679,7 +773,7 @@ def create_transaction(
         category_id = get_owned_leaf_category(
             db, category_id, current_user, payload.type.value
         ).id
-    elif links:
+    elif links or payload.awaiting_credit:
         # Nobody categorizes the friends paying back a dinner: it goes to
         # "Rimborsi" on its own, the way an uncategorized income goes to "Varie".
         category_id = get_or_create_refunds_category(db, current_user).id
@@ -710,11 +804,15 @@ def create_transaction(
         necessity_level_override=necessity_override,
         lent_amount=payload.lent_amount,
         repayment_excess=excess,
+        awaiting_credit=payload.awaiting_credit,
         refunds_transaction_id=payload.refunds_transaction_id,
     )
     db.add(transaction)
     if links:
         credits_service.set_links(db, transaction, links)
+    if payload.settle_advances:
+        # Same commit: the expense and the advances that already paid it back.
+        credits_service.settle_advances(db, current_user, transaction, payload.settle_advances)
     if payload.close_credit_shortfall:
         # Same commit: the repayment and the write-off of what it left open.
         credits_service.close_shortfall(
@@ -896,6 +994,15 @@ def open_credits(
     return credits_service.open_credit_expenses(db, current_user)
 
 
+@router.get("/advances", response_model=list[TransactionSchema])
+def advances(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> list[Transaction]:
+    """Money received ahead of a spend fronted for others, not linked to it yet."""
+    return credits_service.pending_advances(db, current_user)
+
+
 @router.get("/{transaction_id}", response_model=TransactionSchema)
 def get_transaction(
     transaction_id: UUID,
@@ -919,6 +1026,7 @@ def update_transaction(
     # Write-only: acted on after the edit, never stored.
     close_shortfall = bool(update_data.pop("close_credit_shortfall", False))
     shortfall_category_id = update_data.pop("shortfall_category_id", None)
+    settle_advance_ids = update_data.pop("settle_advances", None) or []
     # Not columns: the links live in their own table, applied after the row.
     requested_links: dict[str, Any] = {
         key: update_data.pop(key)
@@ -944,9 +1052,10 @@ def update_transaction(
         current_user,
         transaction,
         update_data,
-        repays=bool(current_links) or bool(
-            requested_links.get("repays") or requested_links.get("repays_transaction_id")
-        ),
+        repays=bool(current_links)
+        or transaction.awaiting_credit
+        or bool(update_data.get("awaiting_credit"))
+        or bool(requested_links.get("repays") or requested_links.get("repays_transaction_id")),
     )
     # Only a return link changes the type (see _apply_refund_link).
     target_type = update_data.get("type", transaction.type)
@@ -956,8 +1065,10 @@ def update_transaction(
             # Explicitly clearing the category on an expense/income transaction
             # falls back to "Varie", same rule as creation — never leave one
             # uncategorized.
-            # Clearing falls back to "Varie", or to "Rimborsi" for a repayment.
-            if will_repay:
+            # Clearing falls back to "Varie", or to "Rimborsi" for a repayment
+            # (or an advance, the same money early).
+            will_await = bool(update_data.get("awaiting_credit", transaction.awaiting_credit))
+            if will_repay or will_await:
                 update_data["category_id"] = get_or_create_refunds_category(
                     db, current_user
                 ).id
@@ -1010,6 +1121,11 @@ def update_transaction(
 
     if new_links is not None:
         credits_service.set_links(db, transaction, new_links)
+
+    if settle_advance_ids:
+        if transaction.type != "expense":
+            raise _unprocessable("Only an expense fronted for others can take advances")
+        credits_service.settle_advances(db, current_user, transaction, settle_advance_ids)
 
     if close_shortfall:
         _validate_repayment_extras(

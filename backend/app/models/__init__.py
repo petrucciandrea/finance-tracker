@@ -276,6 +276,15 @@ class Transaction(Base, TimestampMixin, SoftDeleteMixin):
     # never split in two.
     repayment_excess: Mapped[Decimal | None] = mapped_column(Numeric(18, 8), nullable=True)
 
+    # Income only: money handed over *ahead* of a spend fronted for others (a
+    # friend pays today for next week's dinner). Until it is linked to the
+    # expense it is not income and, in net worth, a debt toward the friend;
+    # linking it (credits.set_links) clears the flag and it becomes an ordinary
+    # repayment dated before its expense.
+    awaiting_credit: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
+
     # A return on one of the user's own expenses: stored as an `expense` with a
     # *positive* amount, so every spend aggregate (they all sum signed values)
     # subtracts it in the month it arrives in, in the expense's category, and
@@ -351,6 +360,11 @@ class Transaction(Base, TimestampMixin, SoftDeleteMixin):
             "repayment_excess IS NULL OR "
             "(type = 'income' AND repayment_excess > 0 AND repayment_excess < amount)",
             name="ck_transactions_repayment_excess",
+        ),
+        CheckConstraint(
+            "NOT awaiting_credit OR (type = 'income' AND repayment_excess IS NULL "
+            "AND refunds_transaction_id IS NULL)",
+            name="ck_transactions_awaiting_credit",
         ),
         CheckConstraint(
             "refunds_transaction_id IS NULL OR (type = 'expense' AND amount > 0 "

@@ -524,7 +524,9 @@ def net_worth(
     )
     # From the converted halves, so the three figures always add up.
     total_tax_liability = total_tax_debt - total_tax_credit
-    total_credits_value = credits_service.load_credit_ledger(db, current_user).value_on(today)
+    total_credits_value, total_advances_value = credits_service.load_credit_ledger(
+        db, current_user
+    ).split_on(today)
     db.commit()  # persist the price/rate cache rows filled in above
 
     total_cash_balance = sum((a.balance_base_currency for a in accounts), Decimal("0"))
@@ -547,6 +549,7 @@ def net_worth(
             + total_holdings_value
             + total_physical_assets_value
             + total_credits_value
+            - total_advances_value
             - total_tax_liability
         ),
         total_cash_balance=total_cash_balance,
@@ -556,6 +559,7 @@ def net_worth(
         total_tax_debt=total_tax_debt,
         total_tax_credit=total_tax_credit,
         total_credits_value=total_credits_value,
+        total_advances_value=total_advances_value,
         accounts=accounts,
         holdings=holdings,
         physical_assets=physical_assets,
@@ -739,7 +743,7 @@ def portfolio_history(
             * rate_on(flat_rate_service.CURRENCY, sample_date)
         )
 
-        credits_base = credit_ledger.value_on(sample_date)
+        credits_base, advances_base = credit_ledger.split_on(sample_date)
 
         points.append(
             PortfolioHistoryPoint(
@@ -748,9 +752,15 @@ def portfolio_history(
                 total_cash_balance_base_currency=cash_base,
                 total_physical_assets_value_base_currency=physical_base,
                 total_credits_base_currency=credits_base,
+                total_advances_base_currency=advances_base,
                 total_liabilities_base_currency=liabilities_base,
                 total_net_worth=(
-                    cash_base + holdings_base + physical_base + credits_base - liabilities_base
+                    cash_base
+                    + holdings_base
+                    + physical_base
+                    + credits_base
+                    - advances_base
+                    - liabilities_base
                 ),
             )
         )

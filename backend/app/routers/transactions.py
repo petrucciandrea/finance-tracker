@@ -57,6 +57,7 @@ from app.services.ownership import (
     get_owned_account,
     get_owned_leaf_category,
 )
+from app.services.transaction_filters import filtered_transactions_query
 from app.services.transfers import create_linked_transfer
 
 router = APIRouter(prefix="/api/v1/transactions", tags=["transactions"])
@@ -640,32 +641,7 @@ def list_transactions(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> TransactionListResponse:
-    query = (
-        db.query(Transaction)
-        .join(Account, Account.id == Transaction.account_id)
-        .filter(Account.user_id == current_user.id, Transaction.deleted_at.is_(None))
-    )
-
-    if params.date_from:
-        query = query.filter(Transaction.date >= params.date_from)
-    if params.date_to:
-        query = query.filter(Transaction.date <= params.date_to)
-    if params.category_id:
-        query = query.filter(Transaction.category_id == params.category_id)
-    if params.account_id:
-        query = query.filter(Transaction.account_id == params.account_id)
-    if params.currency:
-        query = query.filter(Transaction.currency == params.currency)
-    if params.type:
-        query = query.filter(Transaction.type == params.type.value)
-    if params.kind:
-        query = query.filter(credits_service.kind_filter(params.kind.value))
-    if params.merge_transfer_legs and not params.account_id:
-        # Drop the incoming leg (the positive one) of each linked pair. Done
-        # in SQL rather than by the client so pagination counts stay right.
-        query = query.filter(
-            ~(Transaction.counterpart_transaction_id.isnot(None) & (Transaction.amount > 0))
-        )
+    query = filtered_transactions_query(db, current_user, params)
 
     total_items = query.count()
     rows = (

@@ -576,9 +576,8 @@ class Transaction(ORMBase):
     deleted_at: datetime | None = None
 
 
-class TransactionListParams(BaseModel):
-    page: int = Field(default=1, ge=1)
-    page_size: int = Field(default=50, ge=1, le=200)
+class TransactionFilterParams(BaseModel):
+    """The filters shared by the paginated list and the movements report."""
     date_from: date_ | None = None
     date_to: date_ | None = None
     category_id: UUID | None = None
@@ -589,6 +588,11 @@ class TransactionListParams(BaseModel):
     # Show a linked giroconto once, as its outgoing leg. Ignored when
     # filtering by account: there the leg on that account is the one to show.
     merge_transfer_legs: bool = False
+
+
+class TransactionListParams(TransactionFilterParams):
+    page: int = Field(default=1, ge=1)
+    page_size: int = Field(default=50, ge=1, le=200)
 
 
 class TransactionListResponse(BaseModel):

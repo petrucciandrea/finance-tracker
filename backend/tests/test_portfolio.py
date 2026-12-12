@@ -73,6 +73,7 @@ def _mock_get_rate(monkeypatch: pytest.MonkeyPatch) -> None:
     for target in (
         "app.routers.portfolio.get_rate",
         "app.services.net_worth.get_rate",
+        "app.services.net_worth_timeline.get_rate",
         "app.routers.transactions.get_rate",
     ):
         monkeypatch.setattr(
@@ -559,7 +560,7 @@ def test_portfolio_history_returns_points(
         lambda db, asset, start_date, end_date: {},
     )
     monkeypatch.setattr(
-        "app.routers.portfolio.get_rate_history",
+        "app.services.net_worth_timeline.get_rate_history",
         lambda db, from_currency, to_currency, start_date, end_date: {},
     )
     headers = registered_user["auth_headers"]

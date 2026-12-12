@@ -1,6 +1,6 @@
 import { addMonths, endOfMonth, startOfMonth } from '@/lib/dates'
 import { formatMonthYear, toISODate } from '@/lib/format'
-import type { TransactionType } from '@/types'
+import type { TransactionKind, TransactionType } from '@/types'
 
 // Filters live in the URL so links like /transactions?q=… work and the
 // browser's back button undoes a filter change.
@@ -15,6 +15,18 @@ export const PERIOD_LABELS: Record<PeriodKey, string> = {
   all: 'Tutto',
 }
 
+// Credits and returns, beyond the movement's type. "Entrate" in the type
+// control already means income that counts (kind=income), so it isn't here.
+export type CreditFilter = Exclude<TransactionKind, 'income'>
+
+export const CREDIT_LABELS: Record<CreditFilter, string> = {
+  lent: 'Spese anticipate per altri',
+  open_credit: 'Crediti aperti',
+  repayment: 'Rimborsi',
+  advance: 'Anticipi in attesa',
+  refund: 'Resi',
+}
+
 export const DEFAULT_PERIOD: PeriodKey = 'month'
 export const PAGE_SIZES = [25, 50, 100] as const
 
@@ -25,6 +37,7 @@ export interface TransactionFilters {
   category: string
   currency: string
   type: TransactionType | ''
+  credit: CreditFilter | ''
   // Only rows still in the "Varie" fallback.
   misc: boolean
   page: number
@@ -34,6 +47,7 @@ export interface TransactionFilters {
 export function readFilters(params: URLSearchParams): TransactionFilters {
   const period = params.get('period') as PeriodKey | null
   const type = params.get('type')
+  const credit = params.get('credit')
   const size = Number(params.get('size'))
   return {
     q: params.get('q') ?? '',
@@ -42,6 +56,7 @@ export function readFilters(params: URLSearchParams): TransactionFilters {
     category: params.get('category') ?? '',
     currency: params.get('currency') ?? '',
     type: type === 'expense' || type === 'income' || type === 'transfer' ? type : '',
+    credit: credit && credit in CREDIT_LABELS ? (credit as CreditFilter) : '',
     misc: params.get('misc') === '1',
     page: Math.max(1, Number(params.get('page')) || 1),
     size: (PAGE_SIZES as readonly number[]).includes(size) ? size : 25,

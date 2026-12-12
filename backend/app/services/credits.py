@@ -37,7 +37,7 @@ from typing import Any
 from uuid import UUID
 
 from fastapi import HTTPException, status
-from sqlalchemy import exists, func
+from sqlalchemy import exists, func, select
 from sqlalchemy.orm import Session, aliased
 
 from app.models import Account, RepaymentLink, Transaction, User
@@ -77,6 +77,42 @@ def is_repayment(transaction: Any = Transaction) -> Any:
         RepaymentLink.repayment_transaction_id == transaction.id,
         RepaymentLink.deleted_at.is_(None),
     )
+
+
+def closed_amount(expense: Any = Transaction) -> Any:
+    """SQL scalar: what live repayments have closed on `expense` (0 if nothing)."""
+    repayment = aliased(Transaction)
+    return (
+        select(func.coalesce(func.sum(RepaymentLink.amount), 0))
+        .join(repayment, repayment.id == RepaymentLink.repayment_transaction_id)
+        .where(
+            RepaymentLink.expense_transaction_id == expense.id,
+            RepaymentLink.deleted_at.is_(None),
+            repayment.deleted_at.is_(None),
+        )
+        .scalar_subquery()
+    )
+
+
+def kind_filter(kind: str) -> Any:
+    """SQL filter for a `TransactionKind` value (see the schema)."""
+    if kind == "income":
+        return (Transaction.type == "income") & counts_as_income()
+    if kind == "lent":
+        return (Transaction.type == "expense") & Transaction.lent_amount.isnot(None)
+    if kind == "open_credit":
+        return (
+            (Transaction.type == "expense")
+            & Transaction.lent_amount.isnot(None)
+            & (Transaction.lent_amount > closed_amount())
+        )
+    if kind == "repayment":
+        return (Transaction.type == "income") & is_repayment()
+    if kind == "advance":
+        return Transaction.awaiting_credit.is_(True)
+    if kind == "refund":
+        return Transaction.refunds_transaction_id.isnot(None)
+    raise ValueError(kind)
 
 
 def income_counted_base() -> Any:

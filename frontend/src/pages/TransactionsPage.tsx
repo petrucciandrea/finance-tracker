@@ -16,22 +16,26 @@ import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { useAccounts } from '@/hooks/useAccounts'
 import { useAuth } from '@/hooks/useAuth'
 import { useCategories } from '@/hooks/useCategories'
-import { useAllTransactions, useDeleteTransaction, useTransactionsList } from '@/hooks/useTransactions'
+import { useAdvances, useAllTransactions, useDeleteTransaction, useOpenCredits, useTransactionsList } from '@/hooks/useTransactions'
 import { apiErrorMessage } from '@/lib/apiError'
 import { categoryPath, indexById, isMiscCategory, NECESSITY_LABELS, transactionNecessity } from '@/lib/categories'
-import { formatAmount, formatDayHeader } from '@/lib/format'
+import { formatAmount, formatDayHeader, toISODate } from '@/lib/format'
 import { accountLabel, amountKind, isAdvance, repaysOf, totals } from '@/lib/transactions'
 import {
+  CREDIT_LABELS,
   PAGE_SIZES,
   PERIOD_LABELS,
   periodPhrase,
   periodRange,
   readFilters,
+  type CreditFilter,
   type PeriodKey,
   type TransactionFilters,
 } from '@/lib/transactionFilters'
 import type { Account, Category, Transaction, TransactionType } from '@/types'
 
+// "Entrate" is income that counts as such: repayments and advances move cash
+// but aren't income, so the list asks the API for kind=income, not type=income.
 const TYPE_OPTIONS: { value: TransactionType | ''; label: string }[] = [
   { value: '', label: 'Tutti' },
   { value: 'expense', label: 'Uscite' },
@@ -385,7 +389,8 @@ export function TransactionsPage() {
     account_id: filters.account || undefined,
     category_id: filters.category || undefined,
     currency: filters.currency || undefined,
-    type: filters.type || undefined,
+    type: filters.type && filters.type !== 'income' ? filters.type : undefined,
+    kind: filters.credit || (filters.type === 'income' ? ('income' as const) : undefined),
     merge_transfer_legs: true,
   }
 
@@ -420,6 +425,17 @@ export function TransactionsPage() {
     if (t.type === 'transfer') continue
     dayTotals.set(t.date, (dayTotals.get(t.date) ?? 0) + Number(t.amount_base_currency))
   }
+  // What waits to be linked, whatever the filters: advances with no spend yet,
+  // and credits open for over a month.
+  const { data: waitingAdvances } = useAdvances()
+  const { data: openCredits } = useOpenCredits()
+  const staleSince = toISODate(new Date(today.getTime() - 30 * 86_400_000))
+  const staleCredits = (openCredits ?? []).filter((t) => t.date < staleSince)
+  const advanceCount = waitingAdvances?.length ?? 0
+  const toLink = [
+    ...(advanceCount > 0 ? [`${advanceCount} ${advanceCount === 1 ? 'anticipo aspetta la spesa' : 'anticipi aspettano la spesa'} a cui collegarl${advanceCount === 1 ? 'o' : 'i'}`] : []),
+    ...(staleCredits.length > 0 ? [`${staleCredits.length} ${staleCredits.length === 1 ? 'credito aperto' : 'crediti aperti'} da più di 30 giorni`] : []),
+  ]
   const misc = (all.data ?? []).filter((t) => t.type !== 'transfer' && isMiscCategory(lookups.categories.get(t.category_id ?? '')))
   const miscSum = misc.reduce((s, t) => s + Number(t.amount_base_currency), 0)
 
@@ -430,6 +446,7 @@ export function TransactionsPage() {
   if (filters.category) chips.push({ key: 'category', label: 'categoria', text: `Categoria: ${lookups.categories.get(filters.category)?.name ?? '—'}`, clear: { category: null } })
   if (filters.currency) chips.push({ key: 'currency', label: 'valuta', text: `Valuta: ${filters.currency}`, clear: { currency: null } })
   if (filters.type) chips.push({ key: 'type', label: 'tipo', text: TYPE_LABELS[filters.type], clear: { type: null } })
+  if (filters.credit) chips.push({ key: 'credit', label: 'crediti e rimborsi', text: CREDIT_LABELS[filters.credit], clear: { credit: null } })
   if (filters.misc) chips.push({ key: 'misc', label: 'da assegnare', text: 'Solo da assegnare (Varie)', clear: { misc: null } })
   if (filters.q) chips.push({ key: 'q', label: 'ricerca', text: `“${filters.q}”`, clear: { q: null } })
 
@@ -472,7 +489,7 @@ export function TransactionsPage() {
       {importOpen && <TransactionImport onDone={() => update({ import: null }, { keepPage: true })} />}
 
       <section aria-label="Filtri" className="flex flex-col gap-3 rounded-[14px] border border-line bg-card px-4 py-3.5">
-        <div className="grid grid-cols-2 gap-2.5 md:grid-cols-[minmax(220px,2fr)_repeat(4,minmax(0,1fr))]">
+        <div className="grid grid-cols-2 gap-2.5 md:grid-cols-3 xl:grid-cols-[minmax(220px,2fr)_repeat(5,minmax(0,1fr))]">
           <label className={`${filterLabel} col-span-2 md:col-span-1`}>
             Cerca
             <span className="flex min-h-11 items-center gap-2 rounded-[10px] border border-field bg-card px-3 text-ink-3 focus-within:border-accent focus-within:shadow-[0_0_0_3px_var(--color-accent-soft)]">
@@ -528,9 +545,21 @@ export function TransactionsPage() {
               ))}
             </select>
           </label>
+          <label className={filterLabel}>
+            Crediti e rimborsi
+            {/* Exclusive with the type control: each already says what kind of row it is. */}
+            <select value={filters.credit} onChange={(e) => update({ credit: e.target.value, type: null })} className="field text-[14px] font-normal">
+              <option value="">Tutti</option>
+              {(Object.keys(CREDIT_LABELS) as CreditFilter[]).map((c) => (
+                <option key={c} value={c}>
+                  {CREDIT_LABELS[c]}
+                </option>
+              ))}
+            </select>
+          </label>
         </div>
         <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <SegmentedControl label="Tipo di movimento" options={TYPE_OPTIONS} value={filters.type} onChange={(type) => update({ type })} />
+          <SegmentedControl label="Tipo di movimento" options={TYPE_OPTIONS} value={filters.type} onChange={(type) => update({ type, credit: null })} />
           {chips.length > 0 && (
             <div className="flex flex-wrap items-center gap-2">
               {chips.map((chip) => (
@@ -570,6 +599,28 @@ export function TransactionsPage() {
           </div>
         ))}
       </section>
+
+      {toLink.length > 0 && filters.credit !== 'advance' && filters.credit !== 'open_credit' && (
+        <Notice
+          tone="info"
+          action={
+            <span className="flex gap-3">
+              {advanceCount > 0 && (
+                <button type="button" onClick={() => update({ credit: 'advance', type: null, period: 'all' })} className="min-h-8 cursor-pointer underline">
+                  Vedi anticipi
+                </button>
+              )}
+              {staleCredits.length > 0 && (
+                <button type="button" onClick={() => update({ credit: 'open_credit', type: null, period: 'all' })} className="min-h-8 cursor-pointer underline">
+                  Vedi crediti
+                </button>
+              )}
+            </span>
+          }
+        >
+          {`Da collegare: ${toLink.join(' · ')}.`}
+        </Notice>
+      )}
 
       {misc.length > 0 && !filters.misc && (
         <Notice

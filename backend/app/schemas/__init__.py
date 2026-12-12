@@ -101,6 +101,20 @@ class TransactionType(str, Enum):
     transfer = "transfer"
 
 
+class TransactionKind(str, Enum):
+    """
+    What a movement *is* for the credits and returns models, beyond its
+    `type`: an `income` row may be a repayment or an advance (not income),
+    an `expense` row may be a return (spend given back).
+    """
+    income = "income"  # counts as income: no repayment or advance (an excess does)
+    lent = "lent"  # an expense with a share fronted for others
+    open_credit = "open_credit"  # ... with something still to come back
+    repayment = "repayment"
+    advance = "advance"  # money received ahead of its spend, not linked yet
+    refund = "refund"
+
+
 class TransactionSource(str, Enum):
     manual = "manual"
     import_ = "import"
@@ -571,6 +585,7 @@ class TransactionListParams(BaseModel):
     account_id: UUID | None = None
     currency: str | None = None
     type: TransactionType | None = None
+    kind: TransactionKind | None = None
     # Show a linked giroconto once, as its outgoing leg. Ignored when
     # filtering by account: there the leg on that account is the one to show.
     merge_transfer_legs: bool = False

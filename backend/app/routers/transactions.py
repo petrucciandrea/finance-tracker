@@ -658,6 +658,8 @@ def list_transactions(
         query = query.filter(Transaction.currency == params.currency)
     if params.type:
         query = query.filter(Transaction.type == params.type.value)
+    if params.kind:
+        query = query.filter(credits_service.kind_filter(params.kind.value))
     if params.merge_transfer_legs and not params.account_id:
         # Drop the incoming leg (the positive one) of each linked pair. Done
         # in SQL rather than by the client so pagination counts stay right.

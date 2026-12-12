@@ -568,6 +568,13 @@ flag and links (the router clears it before the excess too: the CHECK runs at ev
 money held for the friend (a debt), not a credit closed early, so history reads right too.
 `GET /transactions/advances` lists those waiting.
 
+**Listing by what a row is.** `GET /transactions?kind=` (`credits.kind_filter`): `income` (counts
+as income: no repayment or advance, a repayment with an excess does), `lent`, `open_credit`,
+`repayment`, `advance`, `refund`. The list's "Entrate" asks for `kind=income`, not
+`type=income`, which would include money that isn't income. The "Crediti e rimborsi" filter is
+exclusive with the type control. A banner points at waiting advances and at credits open for
+more than 30 days.
+
 **Settled in kind** (the friend pays the *next* dinner instead of handing cash back):
 `POST /transactions/credit-offsets` → `credits.create_offset` writes, on one account and in one
 commit, the user's own share as an `expense` plus a repayment of the same amount, linked by

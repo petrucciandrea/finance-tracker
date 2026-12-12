@@ -277,6 +277,10 @@ export interface TransactionUpdatePayload {
   refunds_transaction_id?: string | null
 }
 
+// What a movement is for credits and returns, beyond its type: an income may
+// be a repayment or an advance (not income), an expense may be a return.
+export type TransactionKind = 'income' | 'lent' | 'open_credit' | 'repayment' | 'advance' | 'refund'
+
 export interface TransactionListParams {
   page?: number
   page_size?: number
@@ -286,6 +290,7 @@ export interface TransactionListParams {
   account_id?: string
   currency?: string
   type?: TransactionType
+  kind?: TransactionKind
   // One row per linked giroconto (its outgoing leg); ignored with account_id.
   merge_transfer_legs?: boolean
 }

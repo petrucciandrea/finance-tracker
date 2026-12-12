@@ -1326,3 +1326,45 @@ def test_advance_rules(
         headers=headers,
     )
     assert not_an_advance.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# Listing by kind
+# ---------------------------------------------------------------------------
+
+def test_list_filters_by_kind(
+    client: TestClient, headers: dict, card: dict, cash: dict, restaurants: dict
+) -> None:
+    closed = _dinner(client, headers, card, restaurants)
+    still_open = _dinner(client, headers, card, restaurants, on="2026-10-11")
+    own = _dinner(client, headers, card, restaurants, lent=None, on="2026-10-12")
+    repayment = _repay(client, headers, cash, closed).json()
+    salary = _post(
+        client, headers, account_id=cash["id"], amount="1500.00", currency="EUR",
+        date="2026-10-27", type="income",
+    ).json()
+    rounded_up = _post(
+        client, headers, account_id=cash["id"], amount="80.00", currency="EUR",
+        date="2026-11-03", type="income", repays_transaction_id=still_open["id"],
+        repayment_excess="5.00",
+    ).json()
+    advance = _advance(client, headers, cash, amount="30.00", on="2026-11-04").json()
+    refund = _post(
+        client, headers, account_id=card["id"], amount="10.00", currency="EUR",
+        date="2026-11-05", type="expense", refunds_transaction_id=own["id"],
+    ).json()
+    later = _dinner(client, headers, card, restaurants, on="2026-11-06")
+
+    def ids(kind: str) -> set[str]:
+        response = client.get(TRANSACTIONS, params={"kind": kind}, headers=headers)
+        assert response.status_code == 200, response.text
+        return {t["id"] for t in response.json()["data"]}
+
+    # Income that counts: the salary, and the repayment carrying an excess.
+    assert ids("income") == {salary["id"], rounded_up["id"]}
+    assert ids("lent") == {closed["id"], still_open["id"], later["id"]}
+    assert ids("open_credit") == {later["id"]}
+    assert ids("repayment") == {repayment["id"], rounded_up["id"]}
+    assert ids("advance") == {advance["id"]}
+    assert ids("refund") == {refund["id"]}
+    assert client.get(TRANSACTIONS, params={"kind": "nope"}, headers=headers).status_code == 422

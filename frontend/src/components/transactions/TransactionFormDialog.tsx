@@ -15,6 +15,7 @@ import { useAllTransactions, useCreateTransaction, useCreateTransfer, useOpenCre
 import { apiErrorMessage } from '@/lib/apiError'
 import { NECESSITY_LABELS } from '@/lib/categories'
 import { formatAmount, toISODate, toNumber } from '@/lib/format'
+import { repaysOf } from '@/lib/transactions'
 import type { NecessityLevel, Transaction, TransactionType } from '@/types'
 
 const TYPE_OPTIONS: { value: TransactionType; label: string }[] = [
@@ -155,7 +156,7 @@ function initialValues(transaction?: Transaction | null): FormValues {
       necessity_level_override: transaction.necessity_level_override ?? '',
       lent_enabled: transaction.lent_amount !== null,
       lent_amount: transaction.lent_amount !== null ? String(Number(transaction.lent_amount)) : '',
-      income_kind: transaction.refunds_transaction_id ? 'refund' : transaction.repays.length > 0 ? 'repayment' : 'plain',
+      income_kind: transaction.refunds_transaction_id ? 'refund' : repaysOf(transaction).length > 0 ? 'repayment' : 'plain',
       close_shortfall: false,
       shortfall_category_id: '',
       refunds_transaction_id: transaction.refunds_transaction_id ?? '',
@@ -224,10 +225,10 @@ function TransactionForm({ transaction, onDone }: { transaction?: Transaction | 
   // follow the movement's amount (oldest credit first) until the user edits
   // one; `manual` then holds what they typed. An existing split of several
   // credits starts manual, so opening the form doesn't reshuffle it.
-  const ownLinks = new Map((transaction?.repays ?? []).map((l) => [l.expense_id, toNumber(l.amount)]))
-  const [selected, setSelected] = useState<string[]>(() => (transaction?.repays ?? []).map((l) => l.expense_id))
+  const ownLinks = new Map((transaction ? repaysOf(transaction) : []).map((l) => [l.expense_id, toNumber(l.amount)]))
+  const [selected, setSelected] = useState<string[]>(() => (transaction ? repaysOf(transaction) : []).map((l) => l.expense_id))
   const [manual, setManual] = useState<Record<string, string> | null>(() =>
-    transaction && transaction.repays.length > 1 ? Object.fromEntries(transaction.repays.map((l) => [l.expense_id, String(toNumber(l.amount))])) : null,
+    transaction && repaysOf(transaction).length > 1 ? Object.fromEntries(repaysOf(transaction).map((l) => [l.expense_id, String(toNumber(l.amount))])) : null,
   )
   // A new movement's amount is filled in from the credits picked until the
   // user types one.
@@ -346,10 +347,10 @@ function TransactionForm({ transaction, onDone }: { transaction?: Transaction | 
       repays && shortfall > 0 && values.close_shortfall
         ? { close_credit_shortfall: true, shortfall_category_id: values.shortfall_category_id || null }
         : {}
-    const wasRepayment = !!transaction && transaction.repays.length > 0
+    const wasRepayment = !!transaction && repaysOf(transaction).length > 0
     const linksChanged =
       !!transaction &&
-      linksKey(transaction.repays.map((l) => ({ expense_id: l.expense_id, amount: toNumber(l.amount) }))) !==
+      linksKey(repaysOf(transaction).map((l) => ({ expense_id: l.expense_id, amount: toNumber(l.amount) }))) !==
         linksKey((repays ?? []).map((l) => ({ expense_id: l.expense_id, amount: Number(l.amount) })))
     const linkingRefund = !!refunds && (transaction?.refunds_transaction_id ?? null) !== refunds
     try {

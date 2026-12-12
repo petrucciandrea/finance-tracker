@@ -250,6 +250,9 @@ proxies `/api/v1` to Render, so no CORS), GitHub for CI and the `Deploy` workflo
 workflow runs after CI is green on `main`: `alembic upgrade head` against Neon **first**,
 then Render's deploy hook for that commit, so migrations must stay compatible with the
 code still running (add now, drop in a later release). Render's own auto-deploy is off.
+Vercel, on the other hand, publishes the frontend as soon as the push lands, minutes before
+the API: a new response field must be read tolerantly (missing = empty, as `repaysOf` does),
+or the page crashes in that window.
 Free Render web services block outbound SMTP on ports 25/465/587 (use a mail provider
 with another port, e.g. 2525) and have no cron jobs, so the purge job is commented out
 in `render.yaml`. The Vercel rewrite adds a proxy hop, so `TRUSTED_PROXY_COUNT` must be

@@ -20,7 +20,7 @@ import { useAllTransactions, useDeleteTransaction, useTransactionsList } from '@
 import { apiErrorMessage } from '@/lib/apiError'
 import { categoryPath, indexById, isMiscCategory, NECESSITY_LABELS, transactionNecessity } from '@/lib/categories'
 import { formatAmount, formatDayHeader } from '@/lib/format'
-import { accountLabel, amountKind, totals } from '@/lib/transactions'
+import { accountLabel, amountKind, repaysOf, totals } from '@/lib/transactions'
 import {
   PAGE_SIZES,
   PERIOD_LABELS,
@@ -143,11 +143,12 @@ function CreditOnlyBadge({ t }: { t: Transaction }) {
       </span>
     )
   }
-  if (t.repays.length > 0) {
+  const repays = repaysOf(t)
+  if (repays.length > 0) {
     return (
       <>
         <span title="Restituisce soldi anticipati: non è un'entrata" className={`${BADGE} tracking-[0.04em]`}>
-          {t.repays.length > 1 ? `RIMBORSO · ${t.repays.length} crediti` : 'RIMBORSO'}
+          {repays.length > 1 ? `RIMBORSO · ${repays.length} crediti` : 'RIMBORSO'}
         </span>
         {t.repayment_excess !== null && (
           <span title="Quello che ti hanno dato in più del credito: conta come entrata" className={BADGE}>

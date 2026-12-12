@@ -969,7 +969,9 @@ def test_shortfall_on_a_linked_import_and_nothing_open_is_a_no_op(
 # One repayment, several credits
 # ---------------------------------------------------------------------------
 
-def _two_credits(client: TestClient, headers: dict, card: dict, category: dict) -> tuple[dict, dict]:
+def _two_credits(
+    client: TestClient, headers: dict, card: dict, category: dict
+) -> tuple[dict, dict]:
     """The usual dinner (75 fronted) and, two days later, a taxi (30 of 40 fronted)."""
     dinner = _dinner(client, headers, card, category)
     taxi = _dinner(

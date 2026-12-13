@@ -153,7 +153,7 @@ function NewAccountPanel({ balances, baseCurrency, onClose }: { balances: Accoun
   }
 
   return (
-    <section aria-labelledby="new-account" className="flex-[1_1_340px] self-start rounded-[14px] border border-line bg-card px-5 py-4 max-lg:order-first lg:sticky lg:top-20">
+    <section aria-labelledby="new-account" className="flex-[1_1_340px] self-start rounded-[14px] border border-line bg-card px-5 py-4 max-lg:order-first lg:sticky lg:top-7">
       <div className="flex items-center justify-between">
         <h2 id="new-account" className="text-[16px] font-extrabold">
           Nuovo conto

@@ -424,7 +424,7 @@ export function ProfilePage() {
       </section>
 
       <div className="flex flex-wrap items-start gap-4">
-        <nav aria-label="Sezioni del profilo" className="sticky top-20 hidden w-[200px] flex-none rounded-[14px] border border-line bg-card p-1.5 lg:block">
+        <nav aria-label="Sezioni del profilo" className="sticky top-7 hidden w-[200px] flex-none rounded-[14px] border border-line bg-card p-1.5 lg:block">
           <ul>
             {SECTIONS.map((section) => (
               <li key={section.id}>

@@ -912,6 +912,13 @@ Frankfurter, at `https://api.frankfurter.dev/v1` (the old `.app` domain 301-redi
 
 ## Frontend conventions
 
+- Navigation (`components/layout/`): one grouped list (`navigation.ts:useNavGroups`) feeds
+  the desktop sidebar (lg+, collapsible to icons, remembered in `localStorage`; it starts
+  collapsed below 1280 px), the phone's tab bar (the four `TAB_PATHS`) and its "Altro" sheet.
+  A new page is one entry there. The email shows only inside the account menu: a top bar with
+  ten sections and the address overlapped at laptop widths. Categories sit under
+  "Impostazioni", accounts under "Patrimonio". Below lg the top bar shows the page name, so
+  `PageHeader` hides its `<h1>` visually there; keep both on the same breakpoint.
 - Access token lives in memory only; refresh token in `localStorage`. On page load `AuthContext` silently exchanges the refresh token for a new pair before rendering protected routes.
 - The axios interceptor retries a 401 once after refreshing, and **queues** concurrent requests during an in-flight refresh — firing parallel refreshes would race against backend rotation and fail.
 - Mutations invalidate the whole resource query key rather than hand-patching the cache. Fine at this scale.

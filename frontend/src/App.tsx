@@ -19,6 +19,7 @@ import { PhysicalAssetsPage } from '@/pages/PhysicalAssetsPage'
 import { InvoicesPage } from '@/pages/InvoicesPage'
 import { TransactionsPage } from '@/pages/TransactionsPage'
 import { ProfilePage } from '@/pages/ProfilePage'
+import { ReportPage, ReportsIndexPage } from '@/pages/ReportsPage'
 
 function App() {
   return (
@@ -51,6 +52,8 @@ function App() {
             {/* Only linked when the profile's work type is P.IVA forfettaria;
                 the page redirects to the profile otherwise. */}
             <Route path="/invoices" element={<InvoicesPage />} />
+            <Route path="/reports" element={<ReportsIndexPage />} />
+            <Route path="/reports/:type" element={<ReportPage />} />
             <Route path="/profile" element={<ProfilePage />} />
           </Route>
         </Route>

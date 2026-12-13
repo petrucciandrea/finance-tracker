@@ -125,8 +125,19 @@ def _quantize_money(amount: Decimal) -> Decimal:
 
 def allocation_status(db: Session, user: User, on_date: date_) -> AllocationStatus:
     """Planned split vs what actually happened, for the month containing on_date."""
-    plan = get_or_create_plan(db, user)
     period_start, period_end = period_bounds("monthly", on_date)
+    return allocation_between(db, user, period_start, period_end)
+
+
+def allocation_between(
+    db: Session, user: User, period_start: date_, period_end: date_
+) -> AllocationStatus:
+    """
+    The same split over any inclusive range: the summary report reads a whole
+    year with it. The plan is today's (a plan is prospective and mutable), so a
+    past period is measured against the current percentages.
+    """
+    plan = get_or_create_plan(db, user)
 
     income = income_base(db, user, date_from=period_start, date_to=period_end)
     buckets = spend_by_necessity(db, user, date_from=period_start, date_to=period_end)

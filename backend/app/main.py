@@ -24,6 +24,7 @@ from app.routers import (
     portfolio,
     portfolio_allocation,
     portfolio_rules,
+    reports,
     savings_goals,
     transactions,
     vehicle_deadlines,
@@ -152,6 +153,7 @@ app.include_router(vehicle_deadlines.router)
 app.include_router(alerts.router)
 app.include_router(portfolio_allocation.router)
 app.include_router(portfolio_rules.router)
+app.include_router(reports.router)
 
 
 @app.get("/health", tags=["health"])

@@ -38,11 +38,12 @@ def _mock_prices(monkeypatch: pytest.MonkeyPatch) -> None:
         "app.services.asset_prices._fetch_from_yahoo_finance", lambda symbol: SPOT_PER_OUNCE
     )
     # Bound per import site: the router converts the purchase/sale, the
-    # service values the asset today, the portfolio router the history.
+    # service values the asset today, the timeline the history.
     for target in (
         "app.routers.physical_assets.get_rate",
         "app.services.physical_assets.get_rate",
         "app.routers.portfolio.get_rate",
+        "app.services.net_worth_timeline.get_rate",
     ):
         monkeypatch.setattr(target, _fake_rate)
 
@@ -376,7 +377,7 @@ def test_history_includes_physical_assets_from_their_purchase(
     client: TestClient, registered_user: dict, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(
-        "app.routers.portfolio.get_rate_history",
+        "app.services.net_worth_timeline.get_rate_history",
         lambda db, from_currency, to_currency, start_date, end_date: {},
     )
     monkeypatch.setattr(
@@ -408,7 +409,7 @@ def test_history_starts_with_the_first_movement_not_an_older_asset(
     # A car bought long before the user started tracking must not draw years of
     # "net worth = the car" followed by a cliff when the accounts' history begins.
     monkeypatch.setattr(
-        "app.routers.portfolio.get_rate_history",
+        "app.services.net_worth_timeline.get_rate_history",
         lambda db, from_currency, to_currency, start_date, end_date: {},
     )
     headers = registered_user["auth_headers"]
@@ -593,7 +594,7 @@ def test_history_follows_the_grams_held(
     client: TestClient, registered_user: dict, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(
-        "app.routers.portfolio.get_rate_history",
+        "app.services.net_worth_timeline.get_rate_history",
         lambda db, from_currency, to_currency, start_date, end_date: {},
     )
     monkeypatch.setattr(

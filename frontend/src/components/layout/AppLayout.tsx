@@ -17,6 +17,7 @@ import {
   MenuIcon,
   MoonIcon,
   PlanIcon,
+  ReportIcon,
   SunIcon,
   TrendIcon,
   UserIcon,
@@ -62,6 +63,7 @@ function useNavItems(): NavItem[] {
       badge: toClassify,
       badgeLabel: `${toClassify} categorie senza livello di necessità`,
     },
+    { to: '/reports', label: 'Report', icon: ReportIcon },
   ]
 }
 
@@ -163,7 +165,7 @@ export function AppLayout() {
 
   return (
     <div className="flex min-h-screen flex-col">
-      <header className="sticky top-0 z-20 border-b border-line bg-card">
+      <header className="sticky top-0 z-20 border-b border-line bg-card print:hidden">
         <div className="mx-auto flex min-h-16 max-w-[1240px] items-center gap-3 px-3 sm:px-5">
           <button
             ref={menuButtonRef}
@@ -339,11 +341,13 @@ export function AppLayout() {
         )}
       </header>
 
-      <main className="w-full flex-1 px-4 pt-[22px] pb-12 sm:px-5">
+      <main className="w-full flex-1 px-4 pt-[22px] pb-12 sm:px-5 print:p-0">
         <div className="mx-auto flex max-w-[1200px] flex-col gap-4">
           {/* Outside the re-keyed outlet so dismissals survive the toggle;
               re-keyed itself so its amounts follow it. */}
-          <AlertsBanner key={hidden ? 'alerts-hidden' : 'alerts-shown'} />
+          <div className="contents print:hidden">
+            <AlertsBanner key={hidden ? 'alerts-hidden' : 'alerts-shown'} />
+          </div>
           {/* Remount on toggle: the formatters read the flag at render time,
               and memoised rows or chart tooltips wouldn't re-render on their
               own. Query data is cached and filters live in the URL, so
@@ -351,7 +355,7 @@ export function AppLayout() {
           <Outlet key={hidden ? 'amounts-hidden' : 'amounts-shown'} />
         </div>
       </main>
-      <LegalFooter className="pb-6" />
+      <LegalFooter className="pb-6 print:hidden" />
     </div>
   )
 }

@@ -168,6 +168,10 @@ def _fetch_price_history_from_yahoo_finance(
     return prices
 
 
+# A day short of the plan's 365, so a request sent at midnight UTC stays inside it.
+COINGECKO_HISTORY_DAYS = 364
+
+
 def _fetch_price_history_from_coingecko(
     symbol: str, start_date: date_, end_date: date_
 ) -> dict[date_, Decimal]:
@@ -176,6 +180,14 @@ def _fetch_price_history_from_coingecko(
         raise AssetPriceUnavailable(
             f"Unknown crypto symbol {symbol!r} — not in the supported coin map"
         )
+
+    # The free and demo plans answer only the last 365 days and refuse the whole
+    # request (401) when it reaches further back: a chart over "all" history then
+    # lost every crypto price, recent ones included. Ask for what can be had; the
+    # older dates stay unpriced.
+    start_date = max(start_date, date_.today() - timedelta(days=COINGECKO_HISTORY_DAYS))
+    if start_date > end_date:
+        return {}
 
     params: dict[str, str] = {
         "vs_currency": "usd",

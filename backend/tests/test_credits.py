@@ -291,7 +291,7 @@ def test_history_carries_the_credit_per_date(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        "app.routers.portfolio.get_rate_history",
+        "app.services.net_worth_timeline.get_rate_history",
         lambda db, from_currency, to_currency, start_date, end_date: {},
     )
     expense = _dinner(client, headers, card, restaurants, on=date.today().isoformat())

@@ -6,11 +6,20 @@ import { ErrorBlock, LoadingBlock, Notice } from '@/components/ui/EmptyState'
 import { ProgressBar } from '@/components/ui/ProgressBar'
 import { RowMenu } from '@/components/ui/RowMenu'
 import { StatusChip } from '@/components/ui/StatusChip'
+import { ContributionDialog, GoalTransfersDialog } from '@/components/planning/GoalDialogs'
 import { ActionRow, GoalForm, GoalSourcesDialog, StepRow, TaxRow } from '@/components/planning/GoalRows'
 import { Tip } from '@/components/ui/Tip'
 import { useAccounts } from '@/hooks/useAccounts'
 import { usePlan, useUpdatePlan } from '@/hooks/usePlanning'
-import { useDeleteGoal, useExecuteWaterfall, usePillars, useSavingsGoals, useUpdateGoal, useWaterfall } from '@/hooks/useSavingsGoals'
+import {
+  useAddGoalSource,
+  useDeleteGoal,
+  useExecuteWaterfall,
+  usePillars,
+  useSavingsGoals,
+  useUpdateGoal,
+  useWaterfall,
+} from '@/hooks/useSavingsGoals'
 import { apiErrorMessage } from '@/lib/apiError'
 import { formatAmount, formatFullDate, formatShortDate, toISODate, toNumber } from '@/lib/format'
 import { PILLAR_TITLES } from '@/lib/goals'
@@ -32,6 +41,80 @@ const MONTH_CHOICES = ['0.5', '1', '2', '3']
 
 function money(value: string | null, currency: string) {
   return `${formatAmount(value, currency)} ${currency}`
+}
+
+/**
+ * Pillar 4's holdings that no goal claims, one by one, each with a goal to
+ * give it to. Leaving them here is fine too: they already count in pillar 4
+ * and in the portfolio's composition.
+ */
+function FreeHoldingsRow({ item, goals }: { item: PillarItem; goals: SavingsGoal[] }) {
+  const addSource = useAddGoalSource()
+  const [error, setError] = useState<string | null>(null)
+  // Missing while the frontend is deployed ahead of the API.
+  const holdings = item.holdings ?? []
+
+  async function assign(goalId: string, accountId: string, assetId: string) {
+    if (!goalId) return
+    setError(null)
+    try {
+      await addSource.mutateAsync({ goalId, accountId, assetId })
+    } catch (e) {
+      setError(apiErrorMessage(e, 'Impossibile assegnare l’investimento.'))
+    }
+  }
+
+  return (
+    <li className="flex flex-col py-1 text-[13px]">
+      <span className="font-semibold">
+        {item.label}{' '}
+        <Tip label="Devo assegnarli?">
+          Non è obbligatorio: contano già nel pilastro 4 e nella composizione del portafoglio. Assegnarli a un obiettivo, per esempio il PAC, li
+          somma al suo valore.
+        </Tip>
+      </span>
+      <span className="text-ink-2 tabular-nums">{money(item.available, item.currency)}</span>
+      {holdings.length > 0 && (
+        <details className="mt-1">
+          <summary className="min-h-[32px] cursor-pointer font-bold text-accent">Dettaglio e assegnazione</summary>
+          <ul className="mt-1">
+            {holdings.map((h) => (
+              <li key={`${h.account_id}:${h.asset_id}`} className="flex flex-wrap items-center justify-between gap-2 border-t border-line py-1.5 first:border-t-0">
+                <span className="min-w-0">
+                  <b>{h.symbol}</b> <span className="text-ink-3">in {h.account_name}</span>
+                  <span className="block text-ink-2 tabular-nums">{money(h.value, item.currency)}</span>
+                </span>
+                {goals.length > 0 ? (
+                  <label className="flex items-center gap-1 text-[12px] text-ink-2">
+                    <span className="sr-only">Assegna {h.symbol} a un obiettivo</span>
+                    <select
+                      className="field h-9 w-auto py-0"
+                      value=""
+                      disabled={addSource.isPending}
+                      onChange={(e) => assign(e.target.value, h.account_id, h.asset_id)}
+                    >
+                      <option value="">Assegna a…</option>
+                      {goals.map((g) => (
+                        <option key={g.id} value={g.id}>
+                          {g.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+          {goals.length === 0 && <p className="mt-1 text-ink-3">Crea un obiettivo in questo pilastro per assegnarli.</p>}
+          {error && (
+            <div className="mt-1">
+              <ErrorBlock>{error}</ErrorBlock>
+            </div>
+          )}
+        </details>
+      )}
+    </li>
+  )
 }
 
 function ItemRow({ item }: { item: PillarItem }) {
@@ -173,6 +256,8 @@ export function PillarsSection({ date }: { date: string }) {
 
   const [adding, setAdding] = useState<SavingsGoalKind | null>(null)
   const [editingSources, setEditingSources] = useState<SavingsGoal | null>(null)
+  const [editingContribution, setEditingContribution] = useState<SavingsGoal | null>(null)
+  const [viewingTransfers, setViewingTransfers] = useState<SavingsGoal | null>(null)
   const [deleting, setDeleting] = useState<SavingsGoal | null>(null)
   const [deleteError, setDeleteError] = useState<string | null>(null)
   const [goalError, setGoalError] = useState<string | null>(null)
@@ -185,6 +270,7 @@ export function PillarsSection({ date }: { date: string }) {
 
   const goalsById = new Map((goals ?? []).map((g) => [g.id, g]))
   const completed = (goals ?? []).filter((g) => g.completed_at)
+  const longTermGoals = (goals ?? []).filter((g) => g.kind === 'long_term' && !g.completed_at)
   // Already in the server's order: pillar, then priority inside it.
   const steps = waterfall?.steps ?? []
   const actions = waterfall?.actions ?? []
@@ -211,9 +297,10 @@ export function PillarsSection({ date }: { date: string }) {
       .map((a) => {
         const r = resolve(a, choices[actionKey(a)], accounts)
         const from_account_id = r.from as string
-        if (a.purpose === 'tax_provision') return { to_account_id: r.to as string, from_account_id, amount: a.amount }
+        // The amount as the row shows it: the suggestion, or what was typed over it.
+        if (a.purpose === 'tax_provision') return { to_account_id: r.to as string, from_account_id, amount: r.amount }
         // A destination is sent only when it is being linked to the goal.
-        return { goal_id: a.goal_id as string, from_account_id, amount: a.amount, ...(r.linking ? { to_account_id: r.to as string } : {}) }
+        return { goal_id: a.goal_id as string, from_account_id, amount: r.amount, ...(r.linking ? { to_account_id: r.to as string } : {}) }
       })
     if (items.length === 0) return
     try {
@@ -332,6 +419,10 @@ export function PillarsSection({ date }: { date: string }) {
                           label={`Azioni per ${step.name}`}
                           items={[
                             { label: 'Fonti collegate…', onSelect: () => setEditingSources(goalsById.get(step.goal_id) ?? null) },
+                            { label: 'Giroconti del mese…', onSelect: () => setViewingTransfers(goalsById.get(step.goal_id) ?? null) },
+                            ...(step.kind === 'long_term'
+                              ? [{ label: 'Versamento mensile…', onSelect: () => setEditingContribution(goalsById.get(step.goal_id) ?? null) }]
+                              : []),
                             ...(i > 0 ? [{ label: 'Più priorità', onSelect: () => move(step.goal_id, -1) }] : []),
                             ...(i < group.length - 1 ? [{ label: 'Meno priorità', onSelect: () => move(step.goal_id, 1) }] : []),
                             ...(step.target_mode === 'fixed_amount'
@@ -368,9 +459,13 @@ export function PillarsSection({ date }: { date: string }) {
                       : 'Già messo da parte o in arrivo'}
                 </h4>
                 <ul className="mt-1">
-                  {items.map((item) => (
-                    <ItemRow key={`${item.kind}-${item.label}`} item={item} />
-                  ))}
+                  {items.map((item) =>
+                    item.kind === 'free_holdings' ? (
+                      <FreeHoldingsRow key={item.kind} item={item} goals={longTermGoals} />
+                    ) : (
+                      <ItemRow key={`${item.kind}-${item.label}`} item={item} />
+                    ),
+                  )}
                 </ul>
               </section>
             )}
@@ -491,6 +586,8 @@ export function PillarsSection({ date }: { date: string }) {
         {adding !== null && <GoalForm initialKind={adding} onDone={() => setAdding(null)} />}
       </Dialog>
       <GoalSourcesDialog goal={editingSources ? (goalsById.get(editingSources.id) ?? null) : null} onClose={() => setEditingSources(null)} />
+      <ContributionDialog goal={editingContribution} onClose={() => setEditingContribution(null)} />
+      <GoalTransfersDialog goal={viewingTransfers} date={date} onClose={() => setViewingTransfers(null)} />
       <ConfirmDialog
         open={!!deleting}
         title={`Eliminare “${deleting?.name}”?`}

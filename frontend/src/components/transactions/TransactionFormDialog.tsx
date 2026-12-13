@@ -11,6 +11,7 @@ import { Field } from '@/components/ui/Field'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { useAccounts } from '@/hooks/useAccounts'
 import { useCategories } from '@/hooks/useCategories'
+import { useSavingsGoals } from '@/hooks/useSavingsGoals'
 import { useAdvances, useAllTransactions, useCreateTransaction, useCreateTransfer, useOpenCredits, useUpdateTransaction } from '@/hooks/useTransactions'
 import { apiErrorMessage } from '@/lib/apiError'
 import { NECESSITY_LABELS } from '@/lib/categories'
@@ -30,6 +31,9 @@ const baseSchema = z.object({
   // New transfers only: the giroconto's other side. An existing leg can't
   // change accounts, so edit mode never asks for it.
   to_account_id: z.string().optional(),
+  // New transfers only: counted as that goal's saving for the month (a PAC
+  // paid by hand), so the plan doesn't offer the same money again.
+  goal_id: z.string().optional(),
   category_id: z.string().optional(),
   amount: z
     .string()
@@ -157,6 +161,7 @@ function initialValues(transaction?: Transaction | null): FormValues {
       type: transaction.type,
       account_id: transaction.account_id,
       to_account_id: '',
+      goal_id: '',
       category_id: transaction.category_id ?? '',
       amount: String(Math.abs(Number(transaction.amount))),
       currency: transaction.currency,
@@ -182,6 +187,7 @@ function initialValues(transaction?: Transaction | null): FormValues {
     type: 'expense',
     account_id: '',
     to_account_id: '',
+    goal_id: '',
     category_id: '',
     amount: '',
     currency: '',
@@ -218,6 +224,7 @@ function TransactionForm({ transaction, onDone }: { transaction?: Transaction | 
 
   const type = useWatch({ control, name: 'type' })
   const fromAccountId = useWatch({ control, name: 'account_id' })
+  const toAccountId = useWatch({ control, name: 'to_account_id' })
   const lentEnabled = useWatch({ control, name: 'lent_enabled' })
   const lentAmount = useWatch({ control, name: 'lent_amount' })
   const amountValue = useWatch({ control, name: 'amount' })
@@ -364,6 +371,12 @@ function TransactionForm({ transaction, onDone }: { transaction?: Transaction | 
   // offer destinations that can actually receive the money.
   const fromAccount = activeAccounts.find((a) => a.id === fromAccountId)
   const destinationAccounts = activeAccounts.filter((a) => a.id !== fromAccountId && (!fromAccount || a.currency === fromAccount.currency))
+  // Goals the giroconto can count for: the destination must be one of their
+  // accounts (cash or a holding's), as the backend checks.
+  const { data: goals } = useSavingsGoals()
+  const goalChoices = isNewTransfer && toAccountId
+    ? (goals ?? []).filter((g) => !g.completed_at && g.sources.some((src) => src.account_id === toAccountId))
+    : []
 
   async function onSubmit(values: FormValues) {
     setServerError(null)
@@ -438,6 +451,8 @@ function TransactionForm({ transaction, onDone }: { transaction?: Transaction | 
           amount: String(magnitude),
           date: values.date,
           description: values.description || null,
+          // Only a goal still offered for the destination picked last.
+          goal_id: goalChoices.some((g) => g.id === values.goal_id) ? values.goal_id : null,
         })
       } else {
         await createTransaction.mutateAsync({
@@ -526,6 +541,19 @@ function TransactionForm({ transaction, onDone }: { transaction?: Transaction | 
               {destinationAccounts.map((a) => (
                 <option key={a.id} value={a.id}>
                   {a.name} · {a.currency}
+                </option>
+              ))}
+            </select>
+          </Field>
+        )}
+
+        {goalChoices.length > 0 && (
+          <Field label="Conta per l’obiettivo" htmlFor="tx-goal" hint="Facoltativo: il piano lo conta come risparmio del mese e non te lo propone di nuovo.">
+            <select id="tx-goal" className="field" {...register('goal_id')}>
+              <option value="">Nessuno</option>
+              {goalChoices.map((g) => (
+                <option key={g.id} value={g.id}>
+                  {g.name}
                 </option>
               ))}
             </select>

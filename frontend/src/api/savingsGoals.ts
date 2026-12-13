@@ -1,5 +1,7 @@
 import { apiClient } from './client'
 import type {
+  GoalMonthTransfers,
+  SavingsAllocation,
   SavingsGoal,
   WaterfallExecuteRequest,
   WaterfallExecuteResponse,
@@ -66,4 +68,20 @@ export async function executeWaterfall(
     payload,
   )
   return data
+}
+
+export async function getGoalTransfers(goalId: string, date?: string): Promise<GoalMonthTransfers> {
+  const { data } = await apiClient.get<GoalMonthTransfers>(`/planning/goals/${goalId}/transfers`, { params: { date } })
+  return data
+}
+
+export async function linkAllocation(goalId: string, transactionId: string): Promise<SavingsAllocation> {
+  const { data } = await apiClient.post<SavingsAllocation>(`/planning/goals/${goalId}/allocations`, {
+    transaction_id: transactionId,
+  })
+  return data
+}
+
+export async function unlinkAllocation(goalId: string, allocationId: string): Promise<void> {
+  await apiClient.delete(`/planning/goals/${goalId}/allocations/${allocationId}`)
 }

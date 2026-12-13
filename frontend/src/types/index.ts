@@ -256,6 +256,8 @@ export interface TransferCreatePayload {
   amount: string
   date: string
   description?: string | null
+  // Counted as that goal's saving for the month (a PAC paid by hand).
+  goal_id?: string | null
 }
 
 export interface TransactionUpdatePayload {
@@ -777,6 +779,9 @@ export interface SavingsGoal {
   target_date: string | null
   // Reached and spent: out of the cascade, sources retired.
   completed_at: string | null
+  // long_term only: a fixed monthly amount (a PAC). Optional: missing while
+  // the frontend is deployed ahead of the API.
+  monthly_contribution?: string | null
   sources: SavingsGoalSource[]
   deleted_at: string | null
 }
@@ -790,6 +795,7 @@ export interface SavingsGoalCreatePayload {
   target_months?: string | null
   target_amount?: string | null
   target_date?: string | null
+  monthly_contribution?: string | null
 }
 
 export interface SavingsGoalUpdatePayload {
@@ -799,6 +805,7 @@ export interface SavingsGoalUpdatePayload {
   target_months?: string | null
   target_amount?: string | null
   target_date?: string | null
+  monthly_contribution?: string | null
   completed_at?: string | null
 }
 
@@ -829,6 +836,9 @@ export interface WaterfallStep {
   monthly_pace: string | null
   projected_date: string | null
   on_track: boolean | null
+  // A long-term goal's fixed monthly amount; this_month_amount is then what
+  // this month gets (below it when pillars 1–3 left too little).
+  monthly_contribution?: string | null
 }
 
 export interface WaterfallAction {
@@ -860,6 +870,17 @@ export interface PillarItem {
   due_date: string | null
   monthly: string | null
   account_name: string | null
+  // free_holdings only: each holding, so it can be assigned from here.
+  holdings?: FreeHolding[]
+}
+
+export interface FreeHolding {
+  account_id: string
+  account_name: string
+  asset_id: string
+  symbol: string
+  name: string
+  value: string
 }
 
 export interface Pillar {
@@ -901,6 +922,24 @@ export interface SavingsAllocation {
   period_start: string
   amount_base_currency: string
   created_at: string
+}
+
+export interface GoalTransferRow {
+  // Set = counts toward the goal; null = a giroconto that could.
+  allocation_id: string | null
+  // The incoming leg.
+  transaction_id: string
+  date: string
+  amount: string
+  currency: string
+  from_account_name: string | null
+  description: string | null
+}
+
+export interface GoalMonthTransfers {
+  period_start: string
+  counted: GoalTransferRow[]
+  candidates: GoalTransferRow[]
 }
 
 export interface WaterfallExecuteResponse {

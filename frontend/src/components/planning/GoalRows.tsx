@@ -61,7 +61,11 @@ export function StepRow({ step, index, goal, currency }: { step: WaterfallStep; 
             </Tip>
           </p>
         ) : step.target_amount === null ? (
-          <p className="mt-1 text-[13px] text-ink-2">Senza target: riceve tutto ciò che avanza dagli obiettivi sopra. Ora {money(step.current_amount)}.</p>
+          <p className="mt-1 text-[13px] text-ink-2">
+            {step.monthly_contribution
+              ? `Senza target. Ora ${money(step.current_amount)}.`
+              : `Senza target: riceve tutto ciò che avanza dagli obiettivi sopra. Ora ${money(step.current_amount)}.`}
+          </p>
         ) : (
           <>
             <div className="mt-1 flex justify-between text-[13px] text-ink-2">
@@ -79,6 +83,7 @@ export function StepRow({ step, index, goal, currency }: { step: WaterfallStep; 
             </div>
           </>
         )}
+        <ContributionLine step={step} money={money} />
         <GoalSchedule step={step} currency={currency} />
         {step.has_unpriced_sources && (
           <p className="mt-1 text-[13px] font-semibold text-warn">
@@ -89,6 +94,34 @@ export function StepRow({ step, index, goal, currency }: { step: WaterfallStep; 
         <p className="mt-1 text-[12px] text-ink-3">{sources.length ? `Fonti: ${sources.join(', ')}` : 'Nessuna fonte collegata'}</p>
       </div>
     </div>
+  )
+}
+
+/**
+ * A long-term goal with a fixed monthly amount (a PAC): how much of it this
+ * month gets, giroconti already made included. Short only when pillars 1–3
+ * left too little — said in the row, never as a banner: early in the month
+ * the salary may simply not be in yet.
+ */
+function ContributionLine({ step, money }: { step: WaterfallStep; money: (v: string | null) => string }) {
+  if (!step.monthly_contribution || step.is_funded) return null
+  const month = toNumber(step.this_month_amount)
+  const short = month < toNumber(step.monthly_contribution)
+  return (
+    <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-ink-2">
+      <span>
+        Versamento mensile: <b className="text-ink">{money(step.this_month_amount ?? '0')}</b> su {money(step.monthly_contribution)} questo mese
+      </span>
+      {short && (
+        <>
+          <StatusChip kind="warn">Coperto in parte</StatusChip>
+          <Tip label="Perché è coperto in parte">
+            Il versamento arriva dopo tasse, fondo emergenza e spese pianificate: questo mese per ora non resta abbastanza. Puoi comunque fare il
+            giroconto, a mano o scrivendo l’importo nella riga suggerita.
+          </Tip>
+        </>
+      )}
+    </p>
   )
 }
 
@@ -142,7 +175,7 @@ export function ActionRow({
   onToggle: () => void
 }) {
   const r = resolve(action, choice, accounts)
-  const money = `${formatAmount(action.amount, action.currency)} ${action.currency}`
+  const money = `${formatAmount(r.amount || '0', action.currency)} ${action.currency}`
   const open = accounts.filter((a) => !a.closed_at)
   const key = actionKey(action)
   return (
@@ -163,7 +196,7 @@ export function ActionRow({
             </span>
             <StatusChip kind={r.executable ? 'info' : 'warn'}>{r.executable ? 'Giroconto' : 'Da completare'}</StatusChip>
           </div>
-          <div className="mt-1.5 grid gap-2 sm:grid-cols-2">
+          <div className="mt-1.5 grid gap-2 sm:grid-cols-[1fr_1fr_8rem]">
             <label className="flex flex-col gap-0.5 text-[12px] text-ink-2">
               Da
               <select className="field h-9 py-0" value={r.from ?? ''} onChange={(e) => onChoose({ ...choice, from: e.target.value || undefined })} id={`wf-from-${key}`}>
@@ -190,10 +223,25 @@ export function ActionRow({
                 <span className="field flex h-9 items-center py-0 text-ink">{action.to_account_name}</span>
               )}
             </label>
+            <label className="flex flex-col gap-0.5 text-[12px] text-ink-2">
+              Importo
+              {/* Raw value on purpose, like every edit field: "Nascondi
+                  importi" masks what is displayed, not what is typed. */}
+              <input
+                id={`wf-amount-${key}`}
+                inputMode="decimal"
+                className="field h-9 py-0 tabular-nums"
+                value={choice?.amount ?? action.amount}
+                onChange={(e) => onChoose({ ...choice, amount: e.target.value })}
+              />
+            </label>
           </div>
           {/* The backend's reason ends with the context after "— "; what's
               missing is worked out here instead, from the user's picks. */}
           <p className="mt-1 text-[13px] text-ink-2">{r.problem ?? action.reason.replace(/^.*— /, '')}</p>
+          {r.aboveSuggestion && (
+            <p className="mt-0.5 text-[12px] text-ink-3">Più del suggerito: va bene, conta tutto come risparmio del mese.</p>
+          )}
         </div>
       </div>
     </li>
@@ -209,8 +257,10 @@ export function GoalForm({ onDone, initialKind = 'emergency_fund' }: { onDone: (
   const [months, setMonths] = useState('6')
   const [amount, setAmount] = useState('')
   const [targetDate, setTargetDate] = useState('')
+  const [contribution, setContribution] = useState('')
   const [error, setError] = useState<string | null>(null)
   const canHaveDate = kind === 'medium_term' && targetMode === 'fixed_amount'
+  const canHaveContribution = kind === 'long_term'
   // "Whatever is left" is pillar 4's job: open-ended elsewhere is a 422.
   const modes = (Object.keys(TARGET_MODE_LABELS) as TargetMode[]).filter((m) => m !== 'open_ended' || kind === 'long_term')
 
@@ -232,6 +282,7 @@ export function GoalForm({ onDone, initialKind = 'emergency_fund' }: { onDone: (
         target_months: targetMode === 'months_of_primary_expenses' ? months : null,
         target_amount: targetMode === 'fixed_amount' ? amount.replace(',', '.') : null,
         target_date: canHaveDate && targetDate ? targetDate : null,
+        monthly_contribution: canHaveContribution && contribution.trim() ? contribution.trim().replace(',', '.') : null,
       })
       onDone()
     } catch (e) {
@@ -258,7 +309,8 @@ export function GoalForm({ onDone, initialKind = 'emergency_fund' }: { onDone: (
           <select id="goal-mode" className="field" value={targetMode} onChange={(e) => setTargetMode(e.target.value as TargetMode)}>
             {modes.map((m) => (
               <option key={m} value={m}>
-                {TARGET_MODE_LABELS[m]}
+                {/* With a fixed monthly amount it takes that, not the rest. */}
+                {m === 'open_ended' && contribution.trim() ? 'Senza target' : TARGET_MODE_LABELS[m]}
               </option>
             ))}
           </select>
@@ -271,6 +323,18 @@ export function GoalForm({ onDone, initialKind = 'emergency_fund' }: { onDone: (
         {targetMode === 'fixed_amount' && (
           <Field label="Importo" htmlFor="goal-amount">
             <input id="goal-amount" inputMode="decimal" className="field" value={amount} onChange={(e) => setAmount(e.target.value)} />
+          </Field>
+        )}
+        {canHaveContribution && (
+          <Field label="Versamento mensile" htmlFor="goal-contribution" hint="Facoltativo, es. un PAC: ogni mese riceve questa cifra, dopo i pilastri 1–3.">
+            <input
+              id="goal-contribution"
+              inputMode="decimal"
+              className="field"
+              value={contribution}
+              onChange={(e) => setContribution(e.target.value)}
+              placeholder="Es. 200"
+            />
           </Field>
         )}
         {canHaveDate && (

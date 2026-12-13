@@ -23,5 +23,11 @@ export default defineConfig({
     watch: {
       usePolling: true, // file-change detection is unreliable on some Docker+OS combos otherwise
     },
+    // The API is called on the page's own origin, as in production (Vercel's
+    // rewrite): a phone opening http://<lan-ip>:5173 would otherwise call
+    // localhost:8000 on itself, and the backend's CORS list only knows localhost.
+    proxy: {
+      '/api/v1': process.env.API_PROXY_TARGET ?? 'http://localhost:8000',
+    },
   },
 })

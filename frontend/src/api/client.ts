@@ -15,7 +15,7 @@
 import axios, { type AxiosError, type InternalAxiosRequestConfig } from 'axios'
 import type { TokenPair } from '@/types'
 
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8000/api/v1'
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? '/api/v1'
 
 // In-memory only — never localStorage. Lost on page refresh by design; the
 // refresh token (in localStorage) is what lets us silently re-authenticate

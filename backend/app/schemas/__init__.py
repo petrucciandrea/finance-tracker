@@ -510,6 +510,9 @@ class TransferCreate(BaseModel):
     amount: Decimal = Field(gt=0, max_digits=18, decimal_places=8)
     date: date_
     description: str | None = Field(default=None, max_length=500)
+    # Counted as that goal's saving for the month (a PAC paid by hand): the
+    # destination must be one of the goal's accounts.
+    goal_id: UUID | None = None
 
 
 class TransactionUpdate(BaseModel):
@@ -1533,6 +1536,10 @@ class SavingsGoalCreate(BaseModel):
     target_amount: Decimal | None = Field(default=None, gt=0, max_digits=18, decimal_places=2)
     # medium_term + fixed_amount only (422 otherwise).
     target_date: date_ | None = None
+    # long_term only (422 otherwise): a fixed monthly amount, e.g. a PAC.
+    monthly_contribution: Decimal | None = Field(
+        default=None, gt=0, max_digits=18, decimal_places=2
+    )
 
 
 class SavingsGoalUpdate(BaseModel):
@@ -1542,6 +1549,9 @@ class SavingsGoalUpdate(BaseModel):
     target_months: Decimal | None = Field(default=None, gt=0, max_digits=5, decimal_places=2)
     target_amount: Decimal | None = Field(default=None, gt=0, max_digits=18, decimal_places=2)
     target_date: date_ | None = None
+    monthly_contribution: Decimal | None = Field(
+        default=None, gt=0, max_digits=18, decimal_places=2
+    )
     # Set = reached and spent: the goal leaves the cascade and its sources are
     # retired. Cleared = back in the cascade, with no sources.
     completed_at: date_ | None = None
@@ -1569,6 +1579,7 @@ class SavingsGoal(ORMBase):
     target_months: Decimal | None = None
     target_amount: Decimal | None = None
     target_date: date_ | None = None
+    monthly_contribution: Decimal | None = None
     completed_at: date_ | None = None
     sources: list[SavingsGoalSource] = Field(default_factory=list)
     deleted_at: datetime | None = None
@@ -1620,6 +1631,10 @@ class WaterfallStep(BaseModel):
     # The month the gap closes at `monthly_pace`; None = never at this pace.
     projected_date: date_ | None = None
     on_track: bool | None = None
+    # Long-term goals with a fixed monthly amount (a PAC). `this_month_amount`
+    # is then what this month gets (executed + suggested), which falls short
+    # of it when pillars 1–3 left too little.
+    monthly_contribution: Decimal | None = None
 
 
 class WaterfallAction(BaseModel):
@@ -1713,6 +1728,15 @@ class PillarItemKind(str, Enum):
     goal_account_excess = "goal_account_excess"
 
 
+class FreeHolding(BaseModel):
+    account_id: UUID
+    account_name: str
+    asset_id: UUID
+    symbol: str
+    name: str
+    value: Decimal
+
+
 class PillarItem(BaseModel):
     kind: PillarItemKind
     label: str
@@ -1726,6 +1750,9 @@ class PillarItem(BaseModel):
     # amount / months to the due date: what to put aside each month for it.
     monthly: Decimal | None = None
     account_name: str | None = None
+    # `free_holdings` only: the holdings behind the total, so each can be
+    # assigned to a goal from where it is listed.
+    holdings: list[FreeHolding] = Field(default_factory=list)
 
 
 class Pillar(BaseModel):
@@ -1736,7 +1763,8 @@ class Pillar(BaseModel):
     current: Decimal
     gap: Decimal | None = None
     # What to put aside each month to stay on schedule: the dated goals'
-    # required rates plus the items' monthly shares. None = nothing dated.
+    # required rates, the items' monthly shares and pillar 4's fixed monthly
+    # contributions. None = nothing dated or scheduled.
     monthly_required: Decimal | None = None
     steps: list[WaterfallStep]
     items: list[PillarItem]
@@ -1790,6 +1818,31 @@ class SavingsAllocation(ORMBase):
     period_start: date_
     amount_base_currency: Decimal
     created_at: datetime
+
+
+class SavingsAllocationLink(BaseModel):
+    """A giroconto already recorded (the incoming leg), counted for a goal."""
+
+    transaction_id: UUID
+
+
+class GoalTransferRow(BaseModel):
+    # Set = already counts toward the goal; None = could (a giroconto into
+    # one of its accounts this month, counted for no goal).
+    allocation_id: UUID | None = None
+    # The incoming leg.
+    transaction_id: UUID
+    date: date_
+    amount: Decimal
+    currency: str
+    from_account_name: str | None = None
+    description: str | None = None
+
+
+class GoalMonthTransfers(BaseModel):
+    period_start: date_
+    counted: list[GoalTransferRow]
+    candidates: list[GoalTransferRow]
 
 
 class WaterfallExecuteResponse(BaseModel):

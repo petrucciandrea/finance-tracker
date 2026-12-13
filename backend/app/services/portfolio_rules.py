@@ -44,7 +44,6 @@ from app.schemas import (
     PortfolioRuleStatus,
     PresetTarget,
     RuleState,
-    TargetMode,
 )
 from app.schemas import PortfolioRule as PortfolioRuleSchema
 from app.services.operating_cash import operating_cash
@@ -164,12 +163,14 @@ def idle_cash(db: Session, user: User, pillars: PillarsResponse, on_date: date_)
     return max(Decimal("0"), surplus + excess - needs) + max(Decimal("0"), broker_cash)
 
 
-def _open_ended_contribution(pillars: PillarsResponse) -> Decimal:
+def _investing_contribution(pillars: PillarsResponse) -> Decimal:
+    """
+    This month's new money for pillar 4: what the plan suggests to every
+    long-term goal — the open-ended rest and the fixed monthly amounts (PAC)
+    alike, since both end up bought on the same portfolio.
+    """
     investing = next(p for p in pillars.pillars if p.key == PillarKey.investing)
-    return sum(
-        (s.allocated_amount for s in investing.steps if s.target_mode == TargetMode.open_ended),
-        Decimal("0"),
-    )
+    return sum((s.allocated_amount for s in investing.steps), Decimal("0"))
 
 
 def split_contribution(
@@ -241,7 +242,7 @@ def evaluate(
         and r.dimension == ExposureDimension.asset_class.value
         and r.bucket
     }
-    contribution = _open_ended_contribution(pillars)
+    contribution = _investing_contribution(pillars)
     return PortfolioRulesStatus(
         base_currency=user.base_currency,
         rules=statuses,

@@ -234,6 +234,46 @@ def test_new_money_goes_to_the_buckets_below_target() -> None:
     assert [(s.bucket, s.amount) for s in split] == [("bond", Decimal("200.00"))]
 
 
+def test_the_new_money_is_every_long_term_suggestion() -> None:
+    """The PAC's fixed amount is invested too, not only the open-ended rest."""
+    from datetime import date
+    from uuid import uuid4
+
+    from app.schemas import Pillar, PillarKey, PillarsResponse, WaterfallStep
+    from app.services.portfolio_rules import _investing_contribution
+
+    def step(name: str, mode: str, allocated: str) -> WaterfallStep:
+        return WaterfallStep(
+            goal_id=uuid4(),
+            name=name,
+            kind="long_term",
+            priority=0,
+            target_mode=mode,
+            current_amount=Decimal("0"),
+            gap=Decimal("0"),
+            allocated_amount=Decimal(allocated),
+            funding_percentage=0.0,
+            is_funded=False,
+        )
+
+    pillars = PillarsResponse(
+        base_currency="EUR",
+        period_start=date(2026, 9, 1),
+        operating_cash_months=Decimal("1"),
+        has_unpriced_holdings=False,
+        pillars=[
+            Pillar(
+                key=PillarKey.investing,
+                current=Decimal("0"),
+                steps=[step("PAC", "open_ended", "200"), step("Resto", "open_ended", "50")],
+                items=[],
+            )
+        ],
+    )
+
+    assert _investing_contribution(pillars) == Decimal("250")
+
+
 # ---------------------------------------------------------------------------
 # Idle cash and invested share
 # ---------------------------------------------------------------------------

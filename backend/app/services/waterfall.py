@@ -29,6 +29,12 @@ its date — but its step also says what each month must bring to arrive on
 time, what this month actually brings, and when the gap closes at that
 pace. A goal marked reached (`completed_at`) leaves the cascade.
 
+A long-term goal can carry a **monthly contribution** (a PAC). It then asks
+that much a month, less what was already put in this month, and the cascade
+moves on to the next rung: unlike the open-ended "residual" goal it never
+absorbs the rest. Still pillar 4, so it only gets what pillars 1–3 leave;
+a short month shows as `this_month_amount` under the contribution.
+
 A source is an account's cash or one holding in it. Holdings are valued from
 the caches only (`cached_holding_values`), so this module still never calls
 out.
@@ -357,14 +363,33 @@ def compute_waterfall(db: Session, user: User, on_date: date_) -> WaterfallPlan:
         current, unpriced = values.current[goal.id]
         target, unavailable = _goal_target(goal, monthly_primary)
 
+        contribution = goal.monthly_contribution
+        done = executed.get(goal.id, Decimal("0"))
+
         if cascade_closed or unavailable:
             # Either an open-ended rung above already took everything, or
             # this rung's target isn't knowable yet. Report it, allocate
             # nothing, and — crucially — don't mark it funded.
             steps.append(_step(goal, target, unavailable, current, Decimal("0"), is_funded=False))
+            if contribution is not None:
+                _contribution_fields(steps[-1], contribution, done)
             continue
 
-        if target is None:  # open_ended: absorbs the remainder and closes the cascade
+        if contribution is not None:
+            # A fixed monthly amount (a PAC): this month's, less what was
+            # already put in. It takes no more, so the cascade goes on.
+            due = max(Decimal("0"), contribution - done)
+            is_funded = False
+            if target is not None:
+                is_funded = target > 0 and current >= target * FUNDED_THRESHOLD
+                due = Decimal("0") if is_funded else min(due, max(Decimal("0"), target - current))
+            wanted = _quantize(min(remaining, due))
+            pieces = _draw(pools, wanted, destination_id) if wanted > 0 else []
+            allocated = _quantize(sum((a for _, a in pieces), Decimal("0")))
+            remaining -= allocated
+            steps.append(_step(goal, target, False, current, allocated, is_funded=is_funded))
+            _contribution_fields(steps[-1], contribution, done + allocated)
+        elif target is None:  # open_ended: absorbs the remainder and closes the cascade
             pieces = _draw(pools, remaining, destination_id)
             allocated = _quantize(sum((a for _, a in pieces), Decimal("0")))
             remaining -= allocated
@@ -530,6 +555,17 @@ def _recurring_shares(rungs: list[_Rung], quota: Decimal) -> dict[UUID, Decimal]
     for r in rungs:
         if r.unavailable:
             continue
+        contribution = r.goal.monthly_contribution
+        if contribution is not None:  # its fixed amount, then the next rung
+            take = min(left, contribution)
+            if r.target is not None:
+                after = r.current + r.allocated
+                if r.target > 0 and after >= r.target * FUNDED_THRESHOLD:
+                    continue
+                take = min(take, max(Decimal("0"), r.target - after))
+            shares[r.goal.id] = take
+            left -= take
+            continue
         if r.target is None:  # open-ended: takes the rest, and closes the cascade
             shares[r.goal.id] = left
             break
@@ -592,6 +628,11 @@ def _schedule(
     )
 
 
+def _contribution_fields(step: WaterfallStep, contribution: Decimal, this_month: Decimal) -> None:
+    step.monthly_contribution = _quantize(contribution)
+    step.this_month_amount = _quantize(this_month)
+
+
 def _step(
     goal: SavingsGoal,
     target: Decimal | None,
@@ -634,11 +675,14 @@ def _action(
     source_account: Account | None,
     step: WaterfallStep,
 ) -> WaterfallAction:
-    context = (
-        f"{step.funding_percentage}% del target"
-        if step.target_amount
-        else "obiettivo senza target, assorbe il residuo"
-    )
+    # No amounts in the wording: "Nascondi importi" masks figures on the
+    # client, and this text is shown as is.
+    if step.monthly_contribution is not None:
+        context = "versamento mensile fisso"
+    elif step.target_amount:
+        context = f"{step.funding_percentage}% del target"
+    else:
+        context = "obiettivo senza target, assorbe il residuo"
     return _make_action(
         goal.id, goal.name, "goal", amount, destination_id, accounts_by_id, source_account, context
     )

@@ -14,7 +14,7 @@ from decimal import Decimal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session
 
 from app.deps import get_current_user, get_db
 from app.models import (
@@ -27,12 +27,8 @@ from app.models import (
     User,
 )
 from app.schemas import (
-    SavingsAllocation as SavingsAllocationSchema,
-)
-from app.schemas import (
-    SavingsGoal as SavingsGoalSchema,
-)
-from app.schemas import (
+    GoalMonthTransfers,
+    SavingsAllocationLink,
     SavingsGoalCreate,
     SavingsGoalKind,
     SavingsGoalSourceCreate,
@@ -43,12 +39,19 @@ from app.schemas import (
     WaterfallPlan,
 )
 from app.schemas import (
+    SavingsAllocation as SavingsAllocationSchema,
+)
+from app.schemas import (
+    SavingsGoal as SavingsGoalSchema,
+)
+from app.schemas import (
     SavingsGoalSource as SavingsGoalSourceSchema,
 )
 from app.schemas import (
     Transaction as TransactionSchema,
 )
 from app.services import flat_rate as flat_rate_service
+from app.services import goal_allocations
 from app.services import waterfall as waterfall_service
 from app.services.net_worth import compute_holding_positions
 from app.services.ownership import get_owned_account
@@ -59,19 +62,8 @@ router = APIRouter(prefix="/api/v1/planning", tags=["planning"])
 
 
 def _get_owned_goal(db: Session, goal_id: UUID, user: User) -> SavingsGoal:
-    goal = (
-        db.query(SavingsGoal)
-        .options(selectinload(SavingsGoal.sources))
-        .filter(
-            SavingsGoal.id == goal_id,
-            SavingsGoal.user_id == user.id,
-            SavingsGoal.deleted_at.is_(None),
-        )
-        .first()
-    )
-    if goal is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Savings goal not found")
-    return goal
+    # In the service, since the giroconto form (transactions router) needs it too.
+    return goal_allocations.get_owned_goal(db, goal_id, user)
 
 
 def _validate_target(
@@ -155,7 +147,7 @@ def _placement_priority(
         dated = [g.priority for g in same if g.target_date]
         if dated:
             return max(dated) + 1
-    tail = [g.priority for g in same if g.target_mode == TargetMode.open_ended.value]
+    tail = [g.priority for g in same if _is_residual(g.target_mode, g.monthly_contribution)]
     if tail:
         return min(tail)
     return max((g.priority for g in goals), default=-1) + 1
@@ -182,17 +174,38 @@ def _reject_open_ended_outside_investing(kind: str, target_mode: str) -> None:
         )
 
 
+def _is_residual(target_mode: str, monthly_contribution: Decimal | None) -> bool:
+    """Open-ended with no fixed monthly amount: the goal that takes the rest."""
+    return target_mode == TargetMode.open_ended.value and monthly_contribution is None
+
+
+def _validate_contribution(kind: str, monthly_contribution: Decimal | None) -> None:
+    """
+    A fixed monthly amount is a PAC: pillar 4's way of investing on a
+    schedule. Elsewhere the goals already have their own pace (a target, a
+    date). The database has the same rule as a CHECK; this makes it a 422.
+    """
+    if monthly_contribution is not None and kind != SavingsGoalKind.long_term.value:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Only a long-term goal can have a monthly contribution",
+        )
+
+
 def _reject_second_open_ended(db: Session, user: User, exclude_goal_id: UUID | None = None) -> None:
     """
-    Only one open-ended rung. It absorbs the whole remainder and closes the
-    cascade, so a second one could never receive anything no matter how the
-    priorities are arranged — better a 409 than a goal that silently sits
-    at zero forever.
+    Only one open-ended rung without a monthly contribution. It absorbs the
+    whole remainder and closes the cascade, so a second one could never
+    receive anything no matter how the priorities are arranged — better a
+    409 than a goal that silently sits at zero forever. Open-ended goals
+    with a contribution take their fixed amount and let the cascade go on,
+    so any number of them can coexist.
     """
     query = db.query(SavingsGoal).filter(
         SavingsGoal.user_id == user.id,
         SavingsGoal.deleted_at.is_(None),
         SavingsGoal.target_mode == TargetMode.open_ended.value,
+        SavingsGoal.monthly_contribution.is_(None),
     )
     if exclude_goal_id is not None:
         query = query.filter(SavingsGoal.id != exclude_goal_id)
@@ -226,7 +239,8 @@ def create_goal(
             detail="A new goal's target date must be in the future",
         )
     _reject_open_ended_outside_investing(payload.kind.value, payload.target_mode.value)
-    if payload.target_mode == TargetMode.open_ended:
+    _validate_contribution(payload.kind.value, payload.monthly_contribution)
+    if _is_residual(payload.target_mode.value, payload.monthly_contribution):
         _reject_second_open_ended(db, current_user)
 
     priority = payload.priority
@@ -243,6 +257,7 @@ def create_goal(
         target_months=payload.target_months,
         target_amount=payload.target_amount,
         target_date=payload.target_date,
+        monthly_contribution=payload.monthly_contribution,
     )
     db.add(goal)
     db.commit()
@@ -281,13 +296,12 @@ def execute_waterfall(
     no half-executed batch behind.
     """
     on_date = payload.date or date_.today()
-    period_start, _ = period_bounds("monthly", on_date)
 
     allocations: list[SavingsAllocation] = []
     created: list[Transaction] = []
 
     try:
-        _build_transfers(db, current_user, payload, on_date, period_start, allocations, created)
+        _build_transfers(db, current_user, payload, on_date, allocations, created)
     except HTTPException:
         # The batch is all-or-nothing. Without this, a bad item late in the
         # list would leave the earlier giroconti flushed and visible —
@@ -314,7 +328,6 @@ def _build_transfers(
     current_user: User,
     payload: WaterfallExecuteRequest,
     on_date: date_,
-    period_start: date_,
     allocations: list[SavingsAllocation],
     created: list[Transaction],
 ) -> None:
@@ -377,16 +390,9 @@ def _build_transfers(
             description=f"Risparmio: {goal.name}",
         )
 
-        allocation = SavingsAllocation(
-            user_id=current_user.id,
-            goal_id=goal.id,
-            # The destination leg: the money arriving is what funds the goal.
-            transaction_id=incoming.id,
-            period_start=period_start,
-            amount_base_currency=abs(incoming.amount_base_currency),
-        )
-        db.add(allocation)
-        allocations.append(allocation)
+        # The destination leg: the money arriving is what funds the goal. Its
+        # month is `on_date`'s, the same period the suggestion was made for.
+        allocations.append(goal_allocations.record_allocation(db, current_user, goal, incoming))
         created.extend([outgoing, incoming])
 
 
@@ -452,7 +458,10 @@ def update_goal(
     if target_mode_value != goal.target_mode:
         # Only on a change: a goal stored that way before the rule still saves.
         _reject_open_ended_outside_investing(goal.kind, target_mode_value)
-    if target_mode_value == TargetMode.open_ended.value:
+    monthly_contribution = update_data.get("monthly_contribution", goal.monthly_contribution)
+    if "monthly_contribution" in update_data:
+        _validate_contribution(goal.kind, monthly_contribution)
+    if _is_residual(target_mode_value, monthly_contribution):
         _reject_second_open_ended(db, current_user, exclude_goal_id=goal.id)
 
     completing = goal.completed_at is None and update_data.get("completed_at") is not None
@@ -572,7 +581,9 @@ def _link_source(
             detail="This holds the tax provision — remove it from Fatture first",
         )
 
-    source = SavingsGoalSource(goal_id=goal.id, account_id=account_id, asset_id=asset_id)
+    # Through the relationship, so `goal.sources` already lists it: executing a
+    # suggestion links the account and then checks the giroconto lands on it.
+    source = SavingsGoalSource(goal=goal, account_id=account_id, asset_id=asset_id)
     db.add(source)
     db.flush()
     return source
@@ -609,4 +620,67 @@ def remove_source(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Source not found")
 
     source.deleted_at = datetime.now(UTC)
+    db.commit()
+
+
+@router.get("/goals/{goal_id}/transfers", response_model=GoalMonthTransfers)
+def goal_transfers(
+    goal_id: UUID,
+    on_date: date_ = Query(default_factory=date_.today, alias="date"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> GoalMonthTransfers:
+    """The month's giroconti that count toward the goal, and those that could."""
+    goal = _get_owned_goal(db, goal_id, current_user)
+    return goal_allocations.month_transfers(db, current_user, goal, on_date)
+
+
+@router.post(
+    "/goals/{goal_id}/allocations",
+    response_model=SavingsAllocationSchema,
+    status_code=status.HTTP_201_CREATED,
+)
+def link_allocation(
+    goal_id: UUID,
+    payload: SavingsAllocationLink,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> SavingsAllocation:
+    """
+    Count a giroconto recorded by hand (a PAC paid outside the plan) toward
+    the goal, as if it had been executed from the plan: it fills the month's
+    quota and the goal's monthly contribution.
+    """
+    goal = _get_owned_goal(db, goal_id, current_user)
+    leg = goal_allocations.get_owned_incoming_leg(db, current_user, payload.transaction_id)
+    allocation = goal_allocations.record_allocation(db, current_user, goal, leg)
+    db.commit()
+    db.refresh(allocation)
+    return allocation
+
+
+@router.delete(
+    "/goals/{goal_id}/allocations/{allocation_id}", status_code=status.HTTP_204_NO_CONTENT
+)
+def unlink_allocation(
+    goal_id: UUID,
+    allocation_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> None:
+    """Stop counting a giroconto for the goal. The movement itself stays: it happened."""
+    goal = _get_owned_goal(db, goal_id, current_user)
+    allocation = (
+        db.query(SavingsAllocation)
+        .filter(
+            SavingsAllocation.id == allocation_id,
+            SavingsAllocation.goal_id == goal.id,
+            SavingsAllocation.user_id == current_user.id,
+            SavingsAllocation.deleted_at.is_(None),
+        )
+        .first()
+    )
+    if allocation is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Allocation not found")
+    allocation.deleted_at = datetime.now(UTC)
     db.commit()

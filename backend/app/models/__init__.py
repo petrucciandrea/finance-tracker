@@ -550,6 +550,11 @@ class SavingsGoal(Base, TimestampMixin, SoftDeleteMixin):
     # is the point, buying the car must close the goal, not ask for 10k
     # again. Completing retires the sources, freeing the accounts.
     completed_at: Mapped[date | None] = mapped_column(Date, nullable=True)
+    # Long-term only: a fixed monthly amount (a PAC). The cascade asks this
+    # much a month, less what was already put in this month, and goes on to
+    # the next rung instead of absorbing the rest — so several such goals
+    # can sit in pillar 4 beside the one open-ended "residual" goal.
+    monthly_contribution: Mapped[Decimal | None] = mapped_column(Numeric(18, 2), nullable=True)
 
     user: Mapped["User"] = relationship(back_populates="savings_goals")
     sources: Mapped[list["SavingsGoalSource"]] = relationship(back_populates="goal")
@@ -576,6 +581,11 @@ class SavingsGoal(Base, TimestampMixin, SoftDeleteMixin):
         CheckConstraint(
             "target_date IS NULL OR (kind = 'medium_term' AND target_mode = 'fixed_amount')",
             name="ck_savings_goals_target_date",
+        ),
+        CheckConstraint(
+            "monthly_contribution IS NULL"
+            " OR (kind = 'long_term' AND monthly_contribution > 0)",
+            name="ck_savings_goals_monthly_contribution",
         ),
     )
 

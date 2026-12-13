@@ -418,10 +418,29 @@ open-ended or not-yet-knowable target takes the rest). What is left once all of 
 is that account's *excess*: a pool the cascade draws from after the operating one, with the
 giroconto leaving that account. So a dedicated account above its goal's target also yields
 excess — an overfunded rung still never "gives money back" to itself, but the extra moves on.
-There is **at most one open-ended rung**, and only on a `long_term` goal (422 otherwise; rows
-stored before the rule stay): filled pillar by pillar, an open-ended goal in pillar 2 or 3
-would starve every pillar after it. The other two rules are router-enforced 409s, since
-neither rule's scope fits a unique index on its table.
+There is **at most one open-ended rung without a monthly contribution** (the "residual"), and
+open-ended is only for a `long_term` goal (422 otherwise; rows stored before the rule stay):
+filled pillar by pillar, an open-ended goal in pillar 2 or 3 would starve every pillar after it.
+The other two rules are router-enforced 409s, since neither rule's scope fits a unique index on
+its table.
+
+**Monthly contribution (a PAC).** `savings_goals.monthly_contribution` (long-term only, CHECK +
+422) makes a goal ask that amount a month, less what its allocations already put in this month
+(`allocated_by_goal`), capped at the gap with a fixed target. It **doesn't close the cascade**,
+open-ended or not, so any number of them can sit beside the one residual goal (placed above it).
+Still pillar 4: it only gets what pillars 1–3 leave, and a short month shows as
+`this_month_amount < monthly_contribution` in the row, never as a banner (early in the month the
+salary may not be in yet). The pillar's `monthly_required` is the sum of the contributions.
+
+**Giroconti made by hand count too.** A `savings_allocations` row is what makes money "already
+placed" for the quota and a contribution. `services/goal_allocations.py:record_allocation` writes
+it for the execute endpoint, for `POST /transactions/transfers` with `goal_id` (same commit,
+rolled back whole on a refusal), and for `POST /planning/goals/{id}/allocations` (a giroconto
+recorded earlier; `GET …/transfers?date=` lists the month's counted ones and candidates, `DELETE
+…/allocations/{id}` unlinks without touching the movement). Only the **incoming leg of a linked
+pair** landing on one of the goal's accounts qualifies (the outgoing leg's id is accepted and
+mapped): a pair's amount/date can't be edited, so the frozen amount stays true, and unpaired
+transfers are opening balances and cash legs, not savings. The month is the leg's date.
 Deleting an account that funds a goal is a 409 too — it would vanish from the balance map
 and the goal would silently read as unfunded.
 
@@ -796,7 +815,9 @@ provision claims (investment accounts' idle cash goes to pillar 4 instead), targ
 `allocation_plans.operating_cash_months` × average **total** spend (None without a complete
 month); 2 = `emergency_fund` goals; 3 = `medium_term` goals + the tax provision against
 `cash_requirement` + vehicle deadlines with their monthly share; 4 = `long_term` goals + free
-holdings + idle broker cash, with no target. Vehicle deadlines count in `monthly_required`
+holdings + idle broker cash, with no target. The `free_holdings` item lists each holding
+(`holdings`) so the page can assign it to a long-term goal through the sources endpoint; leaving
+it unassigned is fine (it already counts in pillar 4 and in the composition). Vehicle deadlines count in `monthly_required`
 but not in target/current: nothing records where their money sits.
 
 The survival budget's **months of runway** live off pillars 1 + 2 only
@@ -841,7 +862,8 @@ and saves nothing by itself. Idle cash = pillar 1's surplus − the tax provisio
 gap − the gaps of the emergency fund and of every goal with a target + idle broker cash; invested share = pillar 4 /
 (pillar 4 + idle cash). Same quantity in both, so they can't contradict each other, and
 neither ever counts the tax provision or dated goals as investable. The rebalancing
-suggestion splits **new money** only: selling realises gains and ETF losses can't offset
+suggestion splits **new money** only (this month's suggestions to every pillar-4 goal, the
+residual and the PACs alike): selling realises gains and ETF losses can't offset
 ETF gains.
 
 Plan alerts (`services/plan_alerts.py`, imported lazily by `alerts.build_alerts`): goal

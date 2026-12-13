@@ -46,6 +46,7 @@ from app.schemas import (
 )
 from app.services import credits as credits_service
 from app.services import csv_import as csv_import_service
+from app.services import goal_allocations
 from app.services import refunds as refunds_service
 from app.services.credits import counts_as_income, income_counted_base, net_expense_base
 from app.services.exchange_rates import ExchangeRateUnavailable, get_rate
@@ -821,6 +822,13 @@ def create_transfer(
         else None
     )
 
+    goal = (
+        goal_allocations.get_owned_goal(db, payload.goal_id, current_user)
+        if payload.goal_id
+        else None
+    )
+    default_description = f"Risparmio: {goal.name}" if goal else "Giroconto"
+
     outgoing, incoming = create_linked_transfer(
         db,
         current_user,
@@ -828,9 +836,18 @@ def create_transfer(
         to_account=to_account,
         amount=payload.amount,
         on_date=payload.date,
-        description=payload.description or "Giroconto",
+        description=payload.description or default_description,
         category_id=category_id,
     )
+    if goal is not None:
+        # A PAC paid by hand counts like a suggestion executed from the plan,
+        # in the same commit: a rejected link must not leave the giroconto
+        # flushed behind it (same reasoning as the plan's execute endpoint).
+        try:
+            goal_allocations.record_allocation(db, current_user, goal, incoming)
+        except HTTPException:
+            db.rollback()
+            raise
     db.commit()
     db.refresh(outgoing)
     db.refresh(incoming)

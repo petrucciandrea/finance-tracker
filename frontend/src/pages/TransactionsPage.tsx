@@ -467,7 +467,7 @@ export function TransactionsPage() {
   return (
     <>
       <PageHeader
-        title="Transazioni"
+        title="Movimenti"
         subtitle={`${sum.count} movimenti ${periodPhrase(filters.period, today)} · importi in valuta originale, totali in ${baseCurrency}`}
         actions={
           <>
@@ -640,7 +640,7 @@ export function TransactionsPage() {
           <LoadingBlock className="m-4 h-64" />
         ) : isError ? (
           <div className="p-4">
-            <ErrorBlock>Errore nel caricamento delle transazioni.</ErrorBlock>
+            <ErrorBlock>Errore nel caricamento dei movimenti.</ErrorBlock>
           </div>
         ) : rows.length === 0 ? (
           <div className="p-4">

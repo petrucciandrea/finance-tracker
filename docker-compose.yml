@@ -69,7 +69,9 @@ services:
       context: ./frontend
     restart: unless-stopped
     environment:
-      VITE_API_BASE_URL: http://localhost:8000/api/v1
+      # Same origin as the page; Vite proxies it to the backend (vite.config.ts).
+      VITE_API_BASE_URL: /api/v1
+      API_PROXY_TARGET: http://backend:8000
     ports:
       - "5173:5173"
     volumes:

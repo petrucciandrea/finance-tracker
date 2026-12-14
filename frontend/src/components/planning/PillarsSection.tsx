@@ -6,7 +6,7 @@ import { ErrorBlock, LoadingBlock, Notice } from '@/components/ui/EmptyState'
 import { ProgressBar } from '@/components/ui/ProgressBar'
 import { RowMenu } from '@/components/ui/RowMenu'
 import { StatusChip } from '@/components/ui/StatusChip'
-import { ContributionDialog, GoalTransfersDialog } from '@/components/planning/GoalDialogs'
+import { GoalTransfersDialog, PacDialog } from '@/components/planning/GoalDialogs'
 import { ActionRow, GoalForm, GoalSourcesDialog, StepRow, TaxRow } from '@/components/planning/GoalRows'
 import { Tip } from '@/components/ui/Tip'
 import { useAccounts } from '@/hooks/useAccounts'
@@ -215,9 +215,11 @@ interface ActionListProps {
   onChoose: (key: string, choice: Choice) => void
   selected: Set<string>
   onToggle: (key: string) => void
+  onExecute: (key: string) => void
+  executing: boolean
 }
 
-function ActionList({ actions, choices, onChoose, selected, onToggle }: ActionListProps) {
+function ActionList({ actions, choices, onChoose, selected, onToggle, onExecute, executing }: ActionListProps) {
   const { data: accountList } = useAccounts()
   if (actions.length === 0) return null
   return (
@@ -231,6 +233,8 @@ function ActionList({ actions, choices, onChoose, selected, onToggle }: ActionLi
           onChoose={(c) => onChoose(actionKey(a), c)}
           selected={selected.has(actionKey(a))}
           onToggle={() => onToggle(actionKey(a))}
+          onExecute={() => onExecute(actionKey(a))}
+          executing={executing}
         />
       ))}
     </ul>
@@ -241,8 +245,9 @@ function ActionList({ actions, choices, onChoose, selected, onToggle }: ActionLi
  * The plan in one place: the four pillars in the order money fills them,
  * each with its goals and, under each goal, the giroconti this month
  * suggests for it. The tax provision is served before every pillar (it is a
- * debt) though it is counted in pillar 3. Suggestions are pre-selected and
- * run as one all-or-nothing batch.
+ * debt) though it is counted in pillar 3. Each suggestion runs on its own
+ * button; the pre-selected ones also run together as one all-or-nothing
+ * batch.
  */
 export function PillarsSection({ date }: { date: string }) {
   const { data, isLoading, isError } = usePillars(date)
@@ -290,10 +295,12 @@ export function PillarsSection({ date }: { date: string }) {
     })
   }
 
-  async function runExecute() {
+  // `only`: one row's own button; otherwise every selected row.
+  async function runExecute(only?: string) {
     setExecuteError(null)
+    const keys = only ? new Set([only]) : selected
     const items = executableActions
-      .filter((a) => selected.has(actionKey(a)))
+      .filter((a) => keys.has(actionKey(a)))
       .map((a) => {
         const r = resolve(a, choices[actionKey(a)], accounts)
         const from_account_id = r.from as string
@@ -305,8 +312,10 @@ export function PillarsSection({ date }: { date: string }) {
     if (items.length === 0) return
     try {
       await executeWaterfall.mutateAsync({ date, items })
-      setDeselected(new Set())
-      setChoices({})
+      if (!only) {
+        setDeselected(new Set())
+        setChoices({})
+      }
     } catch (e) {
       // The backend applies the batch all-or-nothing, so nothing landed.
       setExecuteError(apiErrorMessage(e, 'Impossibile eseguire i giroconti.'))
@@ -360,6 +369,8 @@ export function PillarsSection({ date }: { date: string }) {
     onChoose: (key: string, c: Choice) => setChoices((current) => ({ ...current, [key]: c })),
     selected,
     onToggle: toggle,
+    onExecute: (key: string) => runExecute(key),
+    executing: executeWaterfall.isPending,
   }
 
   function renderPillar(pillar: Pillar, index: number, currency: string) {
@@ -418,10 +429,18 @@ export function PillarsSection({ date }: { date: string }) {
                         <RowMenu
                           label={`Azioni per ${step.name}`}
                           items={[
-                            { label: 'Fonti collegate…', onSelect: () => setEditingSources(goalsById.get(step.goal_id) ?? null) },
+                            // A PAC's sources live in its own dialog, beside its products.
+                            ...(step.pac
+                              ? []
+                              : [{ label: 'Fonti collegate…', onSelect: () => setEditingSources(goalsById.get(step.goal_id) ?? null) }]),
                             { label: 'Giroconti del mese…', onSelect: () => setViewingTransfers(goalsById.get(step.goal_id) ?? null) },
                             ...(step.kind === 'long_term'
-                              ? [{ label: 'Versamento mensile…', onSelect: () => setEditingContribution(goalsById.get(step.goal_id) ?? null) }]
+                              ? [
+                                  {
+                                    label: step.pac ? 'Piano di accumulo…' : 'Target e PAC…',
+                                    onSelect: () => setEditingContribution(goalsById.get(step.goal_id) ?? null),
+                                  },
+                                ]
                               : []),
                             ...(i > 0 ? [{ label: 'Più priorità', onSelect: () => move(step.goal_id, -1) }] : []),
                             ...(i < group.length - 1 ? [{ label: 'Meno priorità', onSelect: () => move(step.goal_id, 1) }] : []),
@@ -551,7 +570,7 @@ export function PillarsSection({ date }: { date: string }) {
               </p>
             )}
             {executableActions.length > 0 && (
-              <Button variant="primary" onClick={runExecute} disabled={selected.size === 0 || executeWaterfall.isPending}>
+              <Button variant="primary" onClick={() => runExecute()} disabled={selected.size === 0 || executeWaterfall.isPending}>
                 {executeWaterfall.isPending ? 'Esecuzione…' : `Esegui ${selected.size} ${selected.size === 1 ? 'giroconto' : 'giroconti'}`}
               </Button>
             )}
@@ -583,10 +602,24 @@ export function PillarsSection({ date }: { date: string }) {
       )}
 
       <Dialog open={adding !== null} onClose={() => setAdding(null)} title="Nuovo obiettivo" size="md">
-        {adding !== null && <GoalForm initialKind={adding} onDone={() => setAdding(null)} />}
+        {adding !== null && (
+          <GoalForm
+            initialKind={adding}
+            onDone={(created) => {
+              setAdding(null)
+              // A new PAC goes straight to its products.
+              if (created?.pac) setEditingContribution(created)
+            }}
+          />
+        )}
       </Dialog>
       <GoalSourcesDialog goal={editingSources ? (goalsById.get(editingSources.id) ?? null) : null} onClose={() => setEditingSources(null)} />
-      <ContributionDialog goal={editingContribution} onClose={() => setEditingContribution(null)} />
+      {/* Looked up again on each render: adding a product refetches the goals. */}
+      <PacDialog
+        goal={editingContribution ? (goalsById.get(editingContribution.id) ?? editingContribution) : null}
+        currency={data?.base_currency ?? waterfall?.base_currency ?? 'EUR'}
+        onClose={() => setEditingContribution(null)}
+      />
       <GoalTransfersDialog goal={viewingTransfers} date={date} onClose={() => setViewingTransfers(null)} />
       <ConfirmDialog
         open={!!deleting}

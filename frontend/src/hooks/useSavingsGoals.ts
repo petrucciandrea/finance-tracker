@@ -5,6 +5,8 @@ import { NET_WORTH_KEY } from '@/hooks/usePortfolio'
 import { TRANSACTIONS_KEY } from '@/hooks/useTransactions'
 import type {
   SavingsGoalCreatePayload,
+  SavingsGoalSourceCreatePayload,
+  SavingsGoalSourceUpdatePayload,
   SavingsGoalUpdatePayload,
   WaterfallExecuteRequest,
 } from '@/types'
@@ -69,6 +71,23 @@ export function useAddGoalSource() {
   return useMutation({
     mutationFn: ({ goalId, accountId, assetId }: { goalId: string; accountId: string; assetId?: string | null }) =>
       goalsApi.addSource(goalId, accountId, assetId),
+    onSuccess: () => invalidatePlanning(queryClient),
+  })
+}
+
+export function useAddPacProduct() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: ({ goalId, payload }: { goalId: string; payload: SavingsGoalSourceCreatePayload }) => goalsApi.addProduct(goalId, payload),
+    onSuccess: () => invalidatePlanning(queryClient),
+  })
+}
+
+export function useUpdatePacProduct() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: ({ goalId, sourceId, payload }: { goalId: string; sourceId: string; payload: SavingsGoalSourceUpdatePayload }) =>
+      goalsApi.updateProduct(goalId, sourceId, payload),
     onSuccess: () => invalidatePlanning(queryClient),
   })
 }

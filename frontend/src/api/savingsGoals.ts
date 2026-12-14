@@ -7,6 +7,8 @@ import type {
   WaterfallExecuteResponse,
   SavingsGoalCreatePayload,
   SavingsGoalSource,
+  SavingsGoalSourceCreatePayload,
+  SavingsGoalSourceUpdatePayload,
   SavingsGoalUpdatePayload,
   PillarsResponse,
   WaterfallPlan,
@@ -39,10 +41,22 @@ export async function addSource(
   accountId: string,
   assetId?: string | null,
 ): Promise<SavingsGoalSource> {
-  const { data } = await apiClient.post<SavingsGoalSource>(
-    `/planning/goals/${goalId}/sources`,
-    { account_id: accountId, asset_id: assetId ?? null },
-  )
+  return addProduct(goalId, { account_id: accountId, asset_id: assetId ?? null })
+}
+
+// A source with its full payload: a PAC product (amount, day; by symbol if
+// not held yet).
+export async function addProduct(goalId: string, payload: SavingsGoalSourceCreatePayload): Promise<SavingsGoalSource> {
+  const { data } = await apiClient.post<SavingsGoalSource>(`/planning/goals/${goalId}/sources`, payload)
+  return data
+}
+
+export async function updateProduct(
+  goalId: string,
+  sourceId: string,
+  payload: SavingsGoalSourceUpdatePayload,
+): Promise<SavingsGoalSource> {
+  const { data } = await apiClient.patch<SavingsGoalSource>(`/planning/goals/${goalId}/sources/${sourceId}`, payload)
   return data
 }
 

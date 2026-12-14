@@ -10,21 +10,33 @@ import { ErrorBlock } from '@/components/ui/EmptyState'
 import { Field } from '@/components/ui/Field'
 import { CloseIcon } from '@/components/ui/Icon'
 import { ProgressBar } from '@/components/ui/ProgressBar'
-import { StatusChip } from '@/components/ui/StatusChip'
+import { StatusChip, type StatusKind } from '@/components/ui/StatusChip'
 import { useAccounts } from '@/hooks/useAccounts'
 import { useHoldings } from '@/hooks/usePortfolio'
 import { useAddGoalSource, useCreateGoal, useRemoveGoalSource } from '@/hooks/useSavingsGoals'
 import { apiErrorMessage } from '@/lib/apiError'
-import { formatAmount, formatPercent, toISODate, toNumber } from '@/lib/format'
+import { formatAmount, formatPercent, formatShortDate, toISODate, toNumber } from '@/lib/format'
 import { actionKey, resolve, type Choice } from '@/lib/waterfallActions'
-import type { Account, SavingsGoal, SavingsGoalKind, TargetMode, TaxProvisionRung, WaterfallAction, WaterfallStep } from '@/types'
+import type {
+  Account,
+  PacProduct,
+  PacProductStatus,
+  SavingsGoal,
+  SavingsGoalKind,
+  SavingsGoalSource,
+  TargetMode,
+  TaxProvisionRung,
+  WaterfallAction,
+  WaterfallStep,
+} from '@/types'
 import { GoalSchedule } from '@/components/planning/GoalSchedule'
+import { PacPurchaseDialog } from '@/components/planning/PacPurchaseDialog'
 import { Tip } from '@/components/ui/Tip'
 import { PILLAR_OF_KIND, sourceLabel } from '@/lib/goals'
 
 const TARGET_MODE_LABELS: Record<TargetMode, string> = {
   months_of_primary_expenses: 'Mesi di spese primarie',
-  fixed_amount: 'Importo fisso',
+  fixed_amount: 'Importo da raggiungere',
   open_ended: 'Senza target (assorbe il residuo)',
 }
 
@@ -62,8 +74,8 @@ export function StepRow({ step, index, goal, currency }: { step: WaterfallStep; 
           </p>
         ) : step.target_amount === null ? (
           <p className="mt-1 text-[13px] text-ink-2">
-            {step.monthly_contribution
-              ? `Senza target. Ora ${money(step.current_amount)}.`
+            {step.pac
+              ? `PAC senza target. Ora ${money(step.current_amount)}.`
               : `Senza target: riceve tutto ciò che avanza dagli obiettivi sopra. Ora ${money(step.current_amount)}.`}
           </p>
         ) : (
@@ -83,7 +95,7 @@ export function StepRow({ step, index, goal, currency }: { step: WaterfallStep; 
             </div>
           </>
         )}
-        <ContributionLine step={step} money={money} />
+        <ContributionLine step={step} money={money} currency={currency} />
         <GoalSchedule step={step} currency={currency} />
         {step.has_unpriced_sources && (
           <p className="mt-1 text-[13px] font-semibold text-warn">
@@ -98,30 +110,99 @@ export function StepRow({ step, index, goal, currency }: { step: WaterfallStep; 
 }
 
 /**
- * A long-term goal with a fixed monthly amount (a PAC): how much of it this
- * month gets, giroconti already made included. Short only when pillars 1–3
- * left too little — said in the row, never as a banner: early in the month
- * the salary may simply not be in yet.
+ * A PAC: how much of its monthly amount this month gets (giroconti already
+ * made included), then each product's purchase. Short only when pillars
+ * 1–3 left too little — said in the row, never as a banner: early in the
+ * month the salary may simply not be in yet.
  */
-function ContributionLine({ step, money }: { step: WaterfallStep; money: (v: string | null) => string }) {
-  if (!step.monthly_contribution || step.is_funded) return null
+function ContributionLine({ step, money, currency }: { step: WaterfallStep; money: (v: string | null) => string; currency: string }) {
+  if (!step.pac) return null
+  const contribution = toNumber(step.monthly_contribution)
+  if (contribution <= 0) {
+    return <p className="mt-1 text-[13px] text-ink-3">Nessun prodotto: aggiungili da «Piano di accumulo…» nel menu dell’obiettivo.</p>
+  }
+  if (step.is_funded) {
+    // Usually the monthly amount typed as the target: the PAC stops at once.
+    return (
+      <p className="mt-1 text-[13px] font-semibold text-warn">
+        Target raggiunto: il PAC è fermo.{' '}
+        <Tip label="Cosa fare">
+          Se è un PAC che continua, togli il target da «Piano di accumulo…» nel menu dell’obiettivo: il target è il valore totale a cui fermarsi, non la
+          rata del mese.
+        </Tip>
+      </p>
+    )
+  }
   const month = toNumber(step.this_month_amount)
-  const short = month < toNumber(step.monthly_contribution)
   return (
-    <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-ink-2">
-      <span>
-        Versamento mensile: <b className="text-ink">{money(step.this_month_amount ?? '0')}</b> su {money(step.monthly_contribution)} questo mese
-      </span>
-      {short && (
-        <>
-          <StatusChip kind="warn">Coperto in parte</StatusChip>
-          <Tip label="Perché è coperto in parte">
-            Il versamento arriva dopo tasse, fondo emergenza e spese pianificate: questo mese per ora non resta abbastanza. Puoi comunque fare il
-            giroconto, a mano o scrivendo l’importo nella riga suggerita.
-          </Tip>
-        </>
-      )}
-    </p>
+    <>
+      <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-ink-2">
+        <span>
+          Versamento mensile: <b className="text-ink">{money(step.this_month_amount ?? '0')}</b> su {money(step.monthly_contribution ?? '0')} questo mese
+        </span>
+        {month < contribution && (
+          <>
+            <StatusChip kind="warn">Coperto in parte</StatusChip>
+            <Tip label="Perché è coperto in parte">
+              Il PAC arriva dopo tasse, fondo emergenza e spese pianificate: questo mese per ora non resta abbastanza. Puoi comunque fare il giroconto, a
+              mano o scrivendo l’importo nella riga suggerita.
+            </Tip>
+          </>
+        )}
+      </p>
+      <PacPurchases products={step.pac_products ?? []} money={money} currency={currency} />
+    </>
+  )
+}
+
+const PURCHASE_STATUS: Record<PacProductStatus, { kind: StatusKind; label: string }> = {
+  done: { kind: 'good', label: 'Fatto' },
+  partial: { kind: 'warn', label: 'In parte' },
+  scheduled: { kind: 'info', label: 'Previsto' },
+  late: { kind: 'warn', label: 'Non registrato' },
+  next_month: { kind: 'ok', label: 'Dal prossimo mese' },
+  paused: { kind: 'ok', label: 'In pausa' },
+}
+
+/** Each product's purchase this month, as read from the portfolio's buys. */
+// Still to buy this month: the row offers to record the purchase.
+const TO_BUY: PacProductStatus[] = ['scheduled', 'late', 'partial']
+
+function PacPurchases({ products, money, currency }: { products: PacProduct[]; money: (v: string | null) => string; currency: string }) {
+  const [buying, setBuying] = useState<PacProduct | null>(null)
+  if (products.length === 0) return null
+  return (
+    <>
+    <ul className="mt-1.5 flex flex-col gap-1" aria-label="Acquisti del mese">
+      {products.map((p) => {
+        const status = PURCHASE_STATUS[p.status]
+        return (
+          <li key={p.source_id} className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[13px] text-ink-2">
+            <span>
+              <b className="text-ink">{p.symbol}</b> · {money(p.monthly_amount)} il {formatShortDate(p.due_date)}
+              {toNumber(p.bought_amount) > 0 && <> · comprati {money(p.bought_amount)}</>}
+            </span>
+            <StatusChip kind={status.kind}>
+              {status.label}
+              {p.status === 'paused' && p.resume_on ? ` fino al ${formatShortDate(p.resume_on)}` : ''}
+            </StatusChip>
+            {p.status === 'late' && (
+              <Tip label="Cosa fare">
+                Nessun acquisto di {p.symbol} su {p.account_name} questo mese. Se l’hai fatto, registralo (qui o importando il CSV del broker): lo
+                stato si aggiorna da solo.
+              </Tip>
+            )}
+            {TO_BUY.includes(p.status) && p.asset_type && (
+              <button type="button" onClick={() => setBuying(p)} className="cursor-pointer text-[13px] font-bold text-accent hover:underline">
+                Registra acquisto
+              </button>
+            )}
+          </li>
+        )
+      })}
+    </ul>
+    <PacPurchaseDialog product={buying} currency={currency} onClose={() => setBuying(null)} />
+    </>
   )
 }
 
@@ -166,6 +247,8 @@ export function ActionRow({
   onChoose,
   selected,
   onToggle,
+  onExecute,
+  executing,
 }: {
   action: WaterfallAction
   accounts: Account[]
@@ -173,6 +256,9 @@ export function ActionRow({
   onChoose: (choice: Choice) => void
   selected: boolean
   onToggle: () => void
+  // Just this row, now: the batch button stays for doing them all at once.
+  onExecute: () => void
+  executing: boolean
 }) {
   const r = resolve(action, choice, accounts)
   const money = `${formatAmount(r.amount || '0', action.currency)} ${action.currency}`
@@ -194,7 +280,14 @@ export function ActionRow({
             <span className="font-bold tabular-nums">
               ⇄ {money} verso «{action.goal_name}»
             </span>
-            <StatusChip kind={r.executable ? 'info' : 'warn'}>{r.executable ? 'Giroconto' : 'Da completare'}</StatusChip>
+            <span className="flex items-center gap-2">
+              <StatusChip kind={r.executable ? 'info' : 'warn'}>{r.executable ? 'Giroconto' : 'Da completare'}</StatusChip>
+              {r.executable && (
+                <Button onClick={onExecute} disabled={executing} aria-label={`Esegui il giroconto di ${money} verso ${action.goal_name}`}>
+                  Esegui
+                </Button>
+              )}
+            </span>
           </div>
           <div className="mt-1.5 grid gap-2 sm:grid-cols-[1fr_1fr_8rem]">
             <label className="flex flex-col gap-0.5 text-[12px] text-ink-2">
@@ -248,32 +341,44 @@ export function ActionRow({
   )
 }
 
-export function GoalForm({ onDone, initialKind = 'emergency_fund' }: { onDone: () => void; initialKind?: SavingsGoalKind }) {
+export function GoalForm({
+  onDone,
+  initialKind = 'emergency_fund',
+}: {
+  onDone: (created?: SavingsGoal) => void
+  initialKind?: SavingsGoalKind
+}) {
   const createGoal = useCreateGoal()
   const [name, setName] = useState('')
   const [kind, setKind] = useState<SavingsGoalKind>(initialKind)
   // The emergency fund is sized in months of primary spend; the rest in money.
-  const [targetMode, setTargetMode] = useState<TargetMode>(initialKind === 'emergency_fund' ? 'months_of_primary_expenses' : 'fixed_amount')
+  // Pillar 4 starts without a target: a PAC goes on, and its monthly amount
+  // has its own field (typed as the target, it read as reached at once).
+  const [targetMode, setTargetMode] = useState<TargetMode>(
+    initialKind === 'emergency_fund' ? 'months_of_primary_expenses' : initialKind === 'long_term' ? 'open_ended' : 'fixed_amount',
+  )
   const [months, setMonths] = useState('6')
   const [amount, setAmount] = useState('')
   const [targetDate, setTargetDate] = useState('')
-  const [contribution, setContribution] = useState('')
+  // Pillar 4's goals start as a PAC: the products (amount, day) come next.
+  const [pac, setPac] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const canHaveDate = kind === 'medium_term' && targetMode === 'fixed_amount'
-  const canHaveContribution = kind === 'long_term'
+  const isPac = kind === 'long_term' && pac
   // "Whatever is left" is pillar 4's job: open-ended elsewhere is a 422.
   const modes = (Object.keys(TARGET_MODE_LABELS) as TargetMode[]).filter((m) => m !== 'open_ended' || kind === 'long_term')
 
   function chooseKind(next: SavingsGoalKind) {
     setKind(next)
     if (targetMode === 'open_ended' && next !== 'long_term') setTargetMode('fixed_amount')
+    if (next === 'long_term' && targetMode === 'fixed_amount' && !amount.trim()) setTargetMode('open_ended')
   }
 
   async function submit() {
     setError(null)
     if (!name.trim()) return setError('Il nome è obbligatorio')
     try {
-      await createGoal.mutateAsync({
+      const created = await createGoal.mutateAsync({
         name: name.trim(),
         // No priority: the server places it in its pillar (a dated goal by
         // date, nearest first) and the menu moves it from there.
@@ -282,9 +387,9 @@ export function GoalForm({ onDone, initialKind = 'emergency_fund' }: { onDone: (
         target_months: targetMode === 'months_of_primary_expenses' ? months : null,
         target_amount: targetMode === 'fixed_amount' ? amount.replace(',', '.') : null,
         target_date: canHaveDate && targetDate ? targetDate : null,
-        monthly_contribution: canHaveContribution && contribution.trim() ? contribution.trim().replace(',', '.') : null,
+        pac: isPac,
       })
-      onDone()
+      onDone(created)
     } catch (e) {
       setError(apiErrorMessage(e, "Impossibile creare l'obiettivo."))
     }
@@ -309,8 +414,8 @@ export function GoalForm({ onDone, initialKind = 'emergency_fund' }: { onDone: (
           <select id="goal-mode" className="field" value={targetMode} onChange={(e) => setTargetMode(e.target.value as TargetMode)}>
             {modes.map((m) => (
               <option key={m} value={m}>
-                {/* With a fixed monthly amount it takes that, not the rest. */}
-                {m === 'open_ended' && contribution.trim() ? 'Senza target' : TARGET_MODE_LABELS[m]}
+                {/* A PAC takes the sum of its products, not the rest. */}
+                {m === 'open_ended' && isPac ? 'Senza target (il PAC continua)' : TARGET_MODE_LABELS[m]}
               </option>
             ))}
           </select>
@@ -321,20 +426,20 @@ export function GoalForm({ onDone, initialKind = 'emergency_fund' }: { onDone: (
           </Field>
         )}
         {targetMode === 'fixed_amount' && (
-          <Field label="Importo" htmlFor="goal-amount">
+          <Field
+            label="Importo da raggiungere"
+            htmlFor="goal-amount"
+            hint={kind === 'long_term' ? 'Il valore totale a cui fermarsi, non la rata del mese.' : undefined}
+          >
             <input id="goal-amount" inputMode="decimal" className="field" value={amount} onChange={(e) => setAmount(e.target.value)} />
           </Field>
         )}
-        {canHaveContribution && (
-          <Field label="Versamento mensile" htmlFor="goal-contribution" hint="Facoltativo, es. un PAC: ogni mese riceve questa cifra, dopo i pilastri 1–3.">
-            <input
-              id="goal-contribution"
-              inputMode="decimal"
-              className="field"
-              value={contribution}
-              onChange={(e) => setContribution(e.target.value)}
-              placeholder="Es. 200"
-            />
+        {kind === 'long_term' && (
+          <Field label="Tipo" htmlFor="goal-pac" hint={isPac ? 'Dopo la creazione aggiungi i prodotti: importo e giorno dell’acquisto.' : undefined}>
+            <select id="goal-pac" className="field" value={pac ? 'pac' : 'free'} onChange={(e) => setPac(e.target.value === 'pac')}>
+              <option value="pac">Piano di accumulo (PAC)</option>
+              <option value="free">Investimento libero</option>
+            </select>
           </Field>
         )}
         {canHaveDate && (
@@ -345,7 +450,7 @@ export function GoalForm({ onDone, initialKind = 'emergency_fund' }: { onDone: (
       </div>
       {error && <ErrorBlock>{error}</ErrorBlock>}
       <div className="flex justify-end gap-2">
-        <Button onClick={onDone}>Annulla</Button>
+        <Button onClick={() => onDone()}>Annulla</Button>
         <Button variant="primary" onClick={submit} disabled={createGoal.isPending}>
           {createGoal.isPending ? 'Creazione…' : 'Crea obiettivo'}
         </Button>
@@ -354,7 +459,11 @@ export function GoalForm({ onDone, initialKind = 'emergency_fund' }: { onDone: (
   )
 }
 
-function GoalSourcesForm({ goal }: { goal: SavingsGoal }) {
+/**
+ * The accounts and holdings counted toward a goal. `hide` leaves some out of
+ * the list (a PAC's products, shown with their plan in the PAC dialog).
+ */
+export function GoalSourcesForm({ goal, hide }: { goal: SavingsGoal; hide?: (source: SavingsGoalSource) => boolean }) {
   const { data: accounts } = useAccounts()
   // Only mounted while the dialog is open: listing holdings prices them live.
   const { data: holdings } = useHoldings()
@@ -363,6 +472,7 @@ function GoalSourcesForm({ goal }: { goal: SavingsGoal }) {
   const [choice, setChoice] = useState('')
   const [error, setError] = useState<string | null>(null)
   const linked = new Set(goal.sources.map((s) => `${s.account_id}:${s.asset_id ?? ''}`))
+  const shown = hide ? goal.sources.filter((s) => !hide(s)) : goal.sources
 
   const options = [
     ...(accounts ?? [])
@@ -389,11 +499,11 @@ function GoalSourcesForm({ goal }: { goal: SavingsGoal }) {
 
   return (
     <div className="flex flex-col gap-3">
-      {goal.sources.length === 0 ? (
+      {shown.length === 0 ? (
         <p className="text-[14px] text-ink-3">Nessuna fonte collegata.</p>
       ) : (
         <ul>
-          {goal.sources.map((source) => (
+          {shown.map((source) => (
             <li key={source.id} className="flex items-center justify-between border-t border-line py-1 first:border-t-0">
               <span className="font-semibold">{sourceLabel(source, accounts)}</span>
               <button

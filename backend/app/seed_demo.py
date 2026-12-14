@@ -28,7 +28,7 @@ import os
 import random
 import sys
 from collections import defaultdict
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from datetime import date as date_
 from decimal import ROUND_DOWN, Decimal
 
@@ -49,6 +49,7 @@ from app.models import (
     PhysicalAsset,
     PhysicalAssetMovement,
     PhysicalAssetValuation,
+    SavingsAllocation,
     SavingsGoal,
     SavingsGoalSource,
     TaxPayment,
@@ -60,7 +61,7 @@ from app.services import asset_prices
 from app.services import credits as credits_service
 from app.services import flat_rate as flat_rate_service
 from app.services.exchange_rates import get_rate, get_rate_history
-from app.services.periods import add_months
+from app.services.periods import add_months, month_start
 from app.services.physical_assets import METAL_SYMBOLS, TROY_OUNCE_GRAMS, metal_asset
 from app.services.transfers import create_cash_leg, create_linked_transfer
 from app.services.user_data import erase_user
@@ -169,6 +170,11 @@ LAST_SALARY = (2025, 5)
 # The lean first year, as (first, last) months: the ETF plan stops with the salary and
 # restarts once the invoices cover the month; the transfers to savings wait longer.
 PAC_PAUSED = ((2025, 6), (2026, 4))
+# The monthly plan on Directa: the giroconto lands on the 4th, the ETF is bought on
+# the 5th. The PAC goal's product says the same, so its months read as done.
+PAC_PRODUCT = "VWCE.DE"
+PAC_AMOUNT = Decimal(285)
+PAC_DAY = 5
 SAVINGS_PAUSED = ((2025, 6), (2026, 6))
 MONTH_NAMES = [
     "",
@@ -997,8 +1003,9 @@ class Seeder:
         s = self.start
         first_trading = self.business_day(s + timedelta(days=1))
 
-        # Directa: a lump sum already invested at the start, then a monthly plan that
-        # pauses in the first lean months of the P.IVA.
+        # Directa: a lump sum already invested at the start, then a monthly plan (the
+        # "PAC ETF" goal's product: VWCE on the 5th) that pauses in the first lean months
+        # of the P.IVA. EUNL stays the lump sum the down payment is parked in.
         self.trade(
             "directa", "VWCE.DE", first_trading, "buy", budget=money(2000), fee=money("2.95")
         )
@@ -1010,11 +1017,14 @@ class Seeder:
                 continue
             self.trade(
                 "directa",
-                "EUNL.DE",
-                at(year, month, 5),
+                PAC_PRODUCT,
+                at(year, month, PAC_DAY),
                 "buy",
-                budget=money(285),
+                budget=PAC_AMOUNT,
                 fee=money("2.95"),
+                # Fractional, as a broker's PAC buys: whole shares would spend ~170 of
+                # the 285 and every month would read as bought in part.
+                decimals=4,
             )
         self.trade(
             "directa", "ENI.MI", at(2025, 2, 6), "buy", budget=money(1100), fee=money("2.95")
@@ -1339,14 +1349,24 @@ class Seeder:
             target_amount=Decimal(30000),
             target_date=add_months(self.today, 48),
         )
+        # Pillar 4: the monthly ETF plan as a PAC (its giroconti land on Directa), and
+        # the goal that takes whatever is left, on the dollar broker.
+        pac = SavingsGoal(
+            user_id=self.user.id,
+            name="PAC ETF",
+            kind="long_term",
+            priority=3,
+            target_mode="open_ended",
+            pac=True,
+        )
         long_term = SavingsGoal(
             user_id=self.user.id,
             name="Investimenti a lungo termine",
             kind="long_term",
-            priority=3,
+            priority=4,
             target_mode="open_ended",
         )
-        self.db.add_all([emergency, car, house, long_term])
+        self.db.add_all([emergency, car, house, pac, long_term])
         self.db.flush()
         self.db.add_all(
             [
@@ -1357,9 +1377,60 @@ class Seeder:
                     account_id=self.acc["directa"].id,
                     asset_id=self.assets["EUNL.DE"].id,
                 ),
-                SavingsGoalSource(goal_id=long_term.id, account_id=self.acc["directa"].id),
+                SavingsGoalSource(goal_id=pac.id, account_id=self.acc["directa"].id),
+                # Since the start of the history, with the lean months as a pause, so
+                # the plan reads every past month as it went.
+                SavingsGoalSource(
+                    goal_id=pac.id,
+                    account_id=self.acc["directa"].id,
+                    asset_id=self.assets[PAC_PRODUCT].id,
+                    monthly_amount=PAC_AMOUNT,
+                    purchase_day=PAC_DAY,
+                    paused_since=date_(*PAC_PAUSED[0], 1),
+                    resume_on=add_months(date_(*PAC_PAUSED[1], 1), 1),
+                    created_at=datetime.combine(self.start, time(), tzinfo=UTC),
+                ),
+                SavingsGoalSource(goal_id=long_term.id, account_id=self.acc["ibkr"].id),
             ]
         )
+        self.count_monthly_savings(
+            {
+                ("deposito", "Accantonamento mensile"): emergency,
+                ("auto", "Salvadanaio auto"): car,
+                ("directa", "PAC mensile"): pac,
+            }
+        )
+
+    def count_monthly_savings(self, goals: dict[tuple[str, str], SavingsGoal]) -> None:
+        """
+        The monthly giroconti to savings, counted toward their goal as the app counts
+        one made by hand (a `savings_allocations` row on the incoming leg): otherwise
+        the plan would read every month's PAC as unpaid and offer the money again.
+        """
+        accounts = {self.acc[key].id: key for key, _ in goals}
+        legs = (
+            self.db.query(Transaction)
+            .filter(
+                Transaction.account_id.in_(accounts),
+                Transaction.type == "transfer",
+                Transaction.counterpart_transaction_id.is_not(None),
+                Transaction.amount > 0,
+            )
+            .all()
+        )
+        for leg in legs:
+            goal = goals.get((accounts[leg.account_id], leg.description or ""))
+            if goal is None:
+                continue
+            self.db.add(
+                SavingsAllocation(
+                    user_id=self.user.id,
+                    goal_id=goal.id,
+                    transaction_id=leg.id,
+                    period_start=month_start(leg.date),
+                    amount_base_currency=leg.amount_base_currency,
+                )
+            )
 
     # -- P.IVA forfettaria ---------------------------------------------------
 
@@ -1437,9 +1508,12 @@ class Seeder:
 
     def issue_invoices(self) -> list[Invoice]:
         """
-        One month's work invoiced on its last working day, collected 2–6 weeks later (or
-        not yet). Fees grow month on month; past SPLIT_ABOVE the month is a retainer plus
-        a project for another client.
+        One month's work invoiced on its last working day and collected the month after
+        (or not yet), each client on its usual days: the retainer client between the 10th
+        and the 18th, the others between the 20th and the 28th. Random delays of 2–6
+        weeks used to bunch two months' invoices into one and leave the next with none.
+        Fees grow month on month; past SPLIT_ABOVE the month is a retainer plus a project
+        for another client.
         """
         rivalsa = {
             row.year: Decimal(row.rivalsa_rate)
@@ -1464,8 +1538,10 @@ class Seeder:
                 numbers[year] += 1
                 amount = money(round(fee / 10) * 10)
                 rate = rivalsa[year]
+                pay_year, pay_month = (year + 1, 1) if month == 12 else (year, month + 1)
+                low, high = (10, 18) if client == RETAINER_CLIENT else (20, 28)
                 paid_by_client = self.business_day(
-                    issued + timedelta(days=self.rng.randint(14, 42))
+                    date_(pay_year, pay_month, self.rng.randint(low, high))
                 )
                 collected = paid_by_client if paid_by_client <= self.today else None
                 invoice = Invoice(

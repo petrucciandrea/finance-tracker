@@ -207,11 +207,15 @@ current accounts, savings, cash and three investment accounts (EUR ETFs/stock, U
 crypto), plus physical assets (car, motorcycle, gold coins and jewellery, silver bars; metal costs
 derive from the real spot) with past vehicle deadlines done and paid. The story: an employee until
 May 2025 (salary, then final pay and TFR), on a P.IVA forfettaria from June 2025
-(`work_type = flat_rate`): monthly invoices that grow from ~900 € to ~5,500 €, so the 2026
-advances (computed on a small 2025) fall far short of 2026's taxes; a "Conto Tasse" provision
-source gets the suggested share of each collection and pays every F24 already due. The first year
-is lean: the ETF plan and transfers to savings pause and the savings account tops up the current
-one. A few dinners/holidays are fronted for friends (credits), the latest only partly repaid; one
+(`work_type = flat_rate`): monthly invoices that grow from ~900 € to ~5,500 €, each collected the
+month after on its client's usual days (random 2–6 week delays bunched two months into one and left
+the next empty), so the 2026 advances (computed on a small 2025) fall far short of 2026's taxes; a
+"Conto Tasse" provision source gets the suggested share of each collection and pays every F24
+already due. The first year is lean: the ETF plan and transfers to savings pause and the savings
+account tops up the current one. The ETF plan is the "PAC ETF" goal (VWCE.DE, 285 € on the 5th,
+bought in fractions; the lean months are a product pause), beside the residual long-term goal.
+The monthly giroconti to the emergency fund, the car and the PAC are counted toward their goals
+(`savings_allocations`), as one made by hand would be. A few dinners/holidays are fronted for friends (credits), the latest only partly repaid; one
 repayment is rounded up (excess), one falls short with the rest written off, one
 transfer settles two credits at once, and an advance is paid before its spend (another still
 waits for its dinner). Two online orders

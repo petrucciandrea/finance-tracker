@@ -5,6 +5,8 @@ import { NET_WORTH_KEY } from '@/hooks/usePortfolio'
 import { TRANSACTIONS_KEY } from '@/hooks/useTransactions'
 import type {
   SavingsGoalCreatePayload,
+  SavingsGoalSourceCreatePayload,
+  SavingsGoalSourceUpdatePayload,
   SavingsGoalUpdatePayload,
   WaterfallExecuteRequest,
 } from '@/types'
@@ -73,6 +75,23 @@ export function useAddGoalSource() {
   })
 }
 
+export function useAddPacProduct() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: ({ goalId, payload }: { goalId: string; payload: SavingsGoalSourceCreatePayload }) => goalsApi.addProduct(goalId, payload),
+    onSuccess: () => invalidatePlanning(queryClient),
+  })
+}
+
+export function useUpdatePacProduct() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: ({ goalId, sourceId, payload }: { goalId: string; sourceId: string; payload: SavingsGoalSourceUpdatePayload }) =>
+      goalsApi.updateProduct(goalId, sourceId, payload),
+    onSuccess: () => invalidatePlanning(queryClient),
+  })
+}
+
 export function useRemoveGoalSource() {
   const queryClient = useQueryClient()
   return useMutation({
@@ -93,5 +112,33 @@ export function useExecuteWaterfall() {
       queryClient.invalidateQueries({ queryKey: TRANSACTIONS_KEY })
       queryClient.invalidateQueries({ queryKey: NET_WORTH_KEY })
     },
+  })
+}
+
+export function useGoalTransfers(goalId: string | null, date?: string) {
+  return useQuery({
+    // Under the planning namespace: every planning and transaction write
+    // that could change it already busts PLANNING_KEY.
+    queryKey: ['planning', 'goal-transfers', goalId, date],
+    queryFn: () => goalsApi.getGoalTransfers(goalId as string, date),
+    enabled: !!goalId,
+  })
+}
+
+export function useLinkAllocation() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: ({ goalId, transactionId }: { goalId: string; transactionId: string }) =>
+      goalsApi.linkAllocation(goalId, transactionId),
+    onSuccess: () => invalidatePlanning(queryClient),
+  })
+}
+
+export function useUnlinkAllocation() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: ({ goalId, allocationId }: { goalId: string; allocationId: string }) =>
+      goalsApi.unlinkAllocation(goalId, allocationId),
+    onSuccess: () => invalidatePlanning(queryClient),
   })
 }

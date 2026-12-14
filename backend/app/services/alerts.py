@@ -95,8 +95,13 @@ def commitments(
     user: User,
     scheduled: list[TaxPayment],
     deadlines: list[tuple[VehicleDeadline, PhysicalAsset]],
+    pac_purchases: list[tuple[UUID, str, date_, Decimal]] | None = None,
 ) -> list[AccountCommitment]:
     items: dict[UUID, list[CommitmentItem]] = defaultdict(list)
+    # A PAC's purchases due within a week (services/pac.py): only for the
+    # banner, not for operating_cash — they leave a broker, never pillar 1.
+    for account_id, label, due, amount in pac_purchases or []:
+        items[account_id].append(CommitmentItem(label=label, due_date=due, amount=amount))
     for payment in scheduled:
         if payment.account_id is None:
             continue
@@ -299,7 +304,13 @@ def build_alerts(db: Session, user: User, today: date_ | None = None) -> AlertsR
     today = today or date_.today()
     scheduled = scheduled_payments(db, user)
     deadlines = open_vehicle_deadlines(db, user)
-    commitments_ = commitments(db, user, scheduled, deadlines)
+    # Imported here: pac reads the flat-rate calendar, which imports this
+    # module's neighbours.
+    from app.services.pac import upcoming_purchases
+
+    commitments_ = commitments(
+        db, user, scheduled, deadlines, upcoming_purchases(db, user, today)
+    )
     names = {c.account_id: c.account_name for c in commitments_}
 
     # Imported here: plan_alerts builds on the pillars and the portfolio

@@ -10,6 +10,7 @@ Notes:
   annotated Mapped[Decimal] to match what SQLAlchemy actually hands back.
 """
 
+import calendar
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
@@ -24,6 +25,7 @@ from sqlalchemy import (
     Index,
     Integer,
     Numeric,
+    SmallInteger,
     String,
     UniqueConstraint,
     false,
@@ -32,6 +34,9 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+# Plain date arithmetic, no models: safe to import from here.
+from app.services.periods import next_business_day
 
 
 class Base(DeclarativeBase):
@@ -550,9 +555,42 @@ class SavingsGoal(Base, TimestampMixin, SoftDeleteMixin):
     # is the point, buying the car must close the goal, not ask for 10k
     # again. Completing retires the sources, freeing the accounts.
     completed_at: Mapped[date | None] = mapped_column(Date, nullable=True)
+    # Long-term only: a piano di accumulo. Its products are sources with an
+    # amount and a day of the month; the cascade asks their sum each month,
+    # less what was already put in, and goes on to the next rung instead of
+    # absorbing the rest — so several PACs can sit in pillar 4 beside the one
+    # open-ended "residual" goal. A PAC without products asks nothing.
+    pac: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
 
     user: Mapped["User"] = relationship(back_populates="savings_goals")
     sources: Mapped[list["SavingsGoalSource"]] = relationship(back_populates="goal")
+
+    def contribution_in(self, year: int, month: int) -> Decimal | None:
+        """
+        A PAC's monthly amount in a month: the sum of its products active
+        that month (not paused, not added after their day). Never stored, so
+        it can't drift from them. None for any other goal.
+        """
+        if not self.pac:
+            return None
+        return sum(
+            (
+                s.monthly_amount
+                for s in self.sources
+                if s.deleted_at is None
+                and s.monthly_amount is not None
+                and s.is_active_in(year, month)
+            ),
+            Decimal("0"),
+        )
+
+    @property
+    def monthly_contribution(self) -> Decimal | None:
+        """This month's: what the goal's API shape reports."""
+        today = date.today()
+        return self.contribution_in(today.year, today.month)
 
     __table_args__ = (
         CheckConstraint(
@@ -577,6 +615,7 @@ class SavingsGoal(Base, TimestampMixin, SoftDeleteMixin):
             "target_date IS NULL OR (kind = 'medium_term' AND target_mode = 'fixed_amount')",
             name="ck_savings_goals_target_date",
         ),
+        CheckConstraint("NOT pac OR kind = 'long_term'", name="ck_savings_goals_pac"),
     )
 
 
@@ -609,6 +648,63 @@ class SavingsGoalSource(Base, TimestampMixin, SoftDeleteMixin):
     asset_id: Mapped[uuid.UUID | None] = mapped_column(
         PG_UUID(as_uuid=True), ForeignKey("assets.id"), nullable=True
     )
+    # A PAC's product: what to buy each month (base currency) and on which
+    # day (29–31 = the month's last day; a holiday moves it to the next
+    # working day, as brokers do). Holdings only — cash is where the
+    # giroconto lands, not something to buy — and only on a PAC goal
+    # (router). A product may not be held yet: a PAC starts before its
+    # first purchase.
+    monthly_amount: Mapped[Decimal | None] = mapped_column(Numeric(18, 2), nullable=True)
+    purchase_day: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
+    # A product on pause (a rebalance, a lean month): from `paused_since`
+    # until `resume_on` (excluded), or open-ended. Dates rather than a flag
+    # so a past month still reads as it was, and a pause can end by itself.
+    paused_since: Mapped[date | None] = mapped_column(Date, nullable=True)
+    resume_on: Mapped[date | None] = mapped_column(Date, nullable=True)
+
+    __table_args__ = (
+        CheckConstraint(
+            "(monthly_amount IS NULL AND purchase_day IS NULL)"
+            " OR (asset_id IS NOT NULL AND monthly_amount > 0"
+            " AND purchase_day BETWEEN 1 AND 31)",
+            name="ck_savings_goal_sources_pac_product",
+        ),
+        CheckConstraint(
+            "(paused_since IS NULL AND resume_on IS NULL)"
+            " OR (monthly_amount IS NOT NULL AND paused_since IS NOT NULL"
+            " AND (resume_on IS NULL OR resume_on > paused_since))",
+            name="ck_savings_goal_sources_pause",
+        ),
+    )
+
+    def planned_day(self, year: int, month: int) -> date:
+        """
+        The purchase in a month: the day (29–31 = the last day when shorter),
+        moved to the next working day as a broker executes it.
+        """
+        last = calendar.monthrange(year, month)[1]
+        return next_business_day(date(year, month, min(self.purchase_day or 1, last)))
+
+    def is_paused_in(self, year: int, month: int) -> bool:
+        """
+        Paused that month: the pause starts by the month's end, even after
+        its purchase day ("stop it" means this month too, if not bought
+        yet), and doesn't end by that day (resumed on or before it, the month
+        is bought as usual).
+        """
+        if self.paused_since is None or self.purchase_day is None:
+            return False
+        last = date(year, month, calendar.monthrange(year, month)[1])
+        day = self.planned_day(year, month)
+        return self.paused_since <= last and (self.resume_on is None or self.resume_on > day)
+
+    def is_active_in(self, year: int, month: int) -> bool:
+        """Asks its amount that month: not paused, and not added after its
+        day (it starts the month after)."""
+        if self.is_paused_in(year, month):
+            return False
+        added = self.created_at.date() if self.created_at else None
+        return added is None or added <= self.planned_day(year, month)
 
     goal: Mapped["SavingsGoal"] = relationship(back_populates="sources")
     account: Mapped["Account"] = relationship()

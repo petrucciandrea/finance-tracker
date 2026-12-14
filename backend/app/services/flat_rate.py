@@ -69,6 +69,7 @@ from app.services import asset_prices as asset_prices_service
 from app.services.asset_prices import AssetPriceUnavailable
 from app.services.exchange_rates import ExchangeRateUnavailable, get_rate
 from app.services.net_worth import account_balances, compute_holding_positions
+from app.services.periods import is_business_day, next_business_day  # noqa: F401 (re-exported)
 
 CURRENCY = "EUR"
 CENT = Decimal("0.01")
@@ -262,41 +263,8 @@ def quarter_end(year: int, quarter: int) -> date_:
     return date_(year, quarter * 3 + 1, 1) - timedelta(days=1)
 
 
-# ---------------------------------------------------------------------------
-# Business days: a deadline on a Saturday, Sunday or bank holiday moves to
-# the next working day, and so does the date a direct debit is taken.
-# ---------------------------------------------------------------------------
-
-_FIXED_HOLIDAYS = {
-    (1, 1), (1, 6), (4, 25), (5, 1), (6, 2), (8, 15), (11, 1), (12, 8), (12, 25), (12, 26),
-}
-
-
-def _easter(year: int) -> date_:
-    # Anonymous Gregorian algorithm (Meeus/Jones/Butcher).
-    a, b, c = year % 19, year // 100, year % 100
-    d, e = b // 4, b % 4
-    f = (b + 8) // 25
-    g = (b - f + 1) // 3
-    h = (19 * a + b - d - g + 15) % 30
-    i, k = c // 4, c % 4
-    l_ = (32 + 2 * e + 2 * i - h - k) % 7
-    m = (a + 11 * h + 22 * l_) // 451
-    month = (h + l_ - 7 * m + 114) // 31
-    day = (h + l_ - 7 * m + 114) % 31 + 1
-    return date_(year, month, day)
-
-
-def is_business_day(day: date_) -> bool:
-    if day.weekday() >= 5 or (day.month, day.day) in _FIXED_HOLIDAYS:
-        return False
-    return day != _easter(day.year) + timedelta(days=1)  # Easter Monday
-
-
-def next_business_day(day: date_) -> date_:
-    while not is_business_day(day):
-        day += timedelta(days=1)
-    return day
+# Business days (a deadline on a weekend or holiday moves to the next working
+# day) live in `periods`: the PAC's purchase days use them too, from the model.
 
 
 @dataclass(frozen=True)

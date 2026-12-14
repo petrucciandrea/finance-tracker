@@ -660,3 +660,45 @@ def test_a_one_off_from_the_surplus_is_not_projected_as_a_monthly_pace(
     assert Decimal(step["required_monthly"]) == Decimal("666.67")
     assert step["on_track"] is False
     assert step["projected_date"] == add_months(month_start(TODAY), 60).isoformat()
+
+
+def test_free_holdings_are_listed_one_by_one_and_can_be_assigned(
+    client: TestClient, registered_user: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    headers = registered_user["auth_headers"]
+    broker = _account(client, headers, "Broker", "2000.00", type_="investment")
+    vwce = _buy(client, headers, broker["id"], "VWCE.DE", "10")  # 500
+    _buy(client, headers, broker["id"], "XEON.DE", "4")  # 200
+    pac = _goal(
+        client,
+        headers,
+        name="PAC",
+        kind="long_term",
+        target_mode="open_ended",
+        pac=True,
+    )
+
+    _no_network(monkeypatch)
+    investing = _pillar(client.get(PILLARS_URL, headers=headers).json(), "investing")
+    free = next(i for i in investing["items"] if i["kind"] == "free_holdings")
+    assert [(h["symbol"], Decimal(h["value"])) for h in free["holdings"]] == [
+        ("VWCE.DE", Decimal("500.00")),
+        ("XEON.DE", Decimal("200.00")),
+    ]
+    assert free["holdings"][0]["account_name"] == "Broker"
+
+    linked = _map(client, headers, pac["id"], broker["id"], vwce)
+    assert linked.status_code == 201
+    # A holding already linked becomes one of the PAC's products.
+    planned = client.patch(
+        f"{GOALS_URL}/{pac['id']}/sources/{linked.json()['id']}",
+        json={"monthly_amount": "150.00", "purchase_day": 31},
+        headers=headers,
+    )
+    assert planned.status_code == 200, planned.text
+    investing = _pillar(client.get(PILLARS_URL, headers=headers).json(), "investing")
+    # The PAC's monthly amount is what pillar 4 asks each month.
+    assert Decimal(investing["monthly_required"]) == Decimal("150.00")
+    free = next(i for i in investing["items"] if i["kind"] == "free_holdings")
+    assert [h["symbol"] for h in free["holdings"]] == ["XEON.DE"]
+    assert Decimal(free["available"]) == Decimal("200.00")

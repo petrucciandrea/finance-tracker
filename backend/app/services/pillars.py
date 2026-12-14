@@ -31,6 +31,7 @@ from sqlalchemy.orm import Session
 from app.models import Account, User
 from app.schemas import (
     AccountType,
+    FreeHolding,
     Pillar,
     PillarItem,
     PillarItemKind,
@@ -186,21 +187,34 @@ def build_pillars(db: Session, user: User, on_date: date_) -> PillarsResponse:
 
     # --- Pillar 4's free holdings ----------------------------------------
     free_value = Decimal("0")
-    free_count = 0
+    free: list[FreeHolding] = []
     for key, value in holding_values.items():
         if key in claimed_holdings or key in provision_holdings or value is None:
             continue
         free_value += value
-        free_count += 1
+        account = accounts.get(key[0])
+        asset = positions[key]["asset"]
+        free.append(
+            FreeHolding(
+                account_id=key[0],
+                account_name=account.name if account else "",
+                asset_id=key[1],
+                symbol=asset.symbol,
+                name=asset.name,
+                value=_money(value),
+            )
+        )
     investing_items = list(uninvested)
-    if free_count:
+    if free:
         investing_items.insert(
             0,
             PillarItem(
                 kind=PillarItemKind.free_holdings,
-                label=f"Investimenti non assegnati ({free_count})",
+                label=f"Investimenti non assegnati ({len(free)})",
                 available=_money(free_value),
                 currency=base,
+                # Listed one by one so each can be given a goal from here.
+                holdings=sorted(free, key=lambda h: -h.value),
             ),
         )
 
@@ -224,6 +238,9 @@ def build_pillars(db: Session, user: User, on_date: date_) -> PillarsResponse:
                     target += item.amount
                     has_target = True
         monthly = [s.required_monthly for s in steps if s.required_monthly is not None]
+        # A PAC's fixed amount is pillar 4's "each month", as a dated goal's
+        # required rate is pillar 3's.
+        monthly += [s.monthly_contribution for s in steps if s.monthly_contribution is not None]
         monthly += [i.monthly for i in items if i.monthly is not None and i.currency == base]
         return Pillar(
             key=key,

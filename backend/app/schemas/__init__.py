@@ -510,6 +510,9 @@ class TransferCreate(BaseModel):
     amount: Decimal = Field(gt=0, max_digits=18, decimal_places=8)
     date: date_
     description: str | None = Field(default=None, max_length=500)
+    # Counted as that goal's saving for the month (a PAC paid by hand): the
+    # destination must be one of the goal's accounts.
+    goal_id: UUID | None = None
 
 
 class TransactionUpdate(BaseModel):
@@ -1277,7 +1280,8 @@ class Alert(BaseModel):
     the plan's (services/plan_alerts.py): goal_overdue, goal_due_soon,
     goal_behind_schedule, goal_horizon_mismatch, allocation_out_of_band,
     allocation_over_cap, excess_cash, below_min_invested_share,
-    investing_without_emergency_fund, exposure_data_stale.
+    investing_without_emergency_fund, exposure_data_stale, pac_purchase_late
+    (a PAC product not bought by its day plus the grace days).
     """
 
     # Stable while its cause is unchanged, so a dismissal can be remembered.
@@ -1533,6 +1537,9 @@ class SavingsGoalCreate(BaseModel):
     target_amount: Decimal | None = Field(default=None, gt=0, max_digits=18, decimal_places=2)
     # medium_term + fixed_amount only (422 otherwise).
     target_date: date_ | None = None
+    # long_term only (422 otherwise): a piano di accumulo, whose monthly
+    # amount is the sum of its products (added as sources).
+    pac: bool = False
 
 
 class SavingsGoalUpdate(BaseModel):
@@ -1542,6 +1549,8 @@ class SavingsGoalUpdate(BaseModel):
     target_months: Decimal | None = Field(default=None, gt=0, max_digits=5, decimal_places=2)
     target_amount: Decimal | None = Field(default=None, gt=0, max_digits=18, decimal_places=2)
     target_date: date_ | None = None
+    # Turning it off keeps the products as plain sources, without a plan.
+    pac: bool | None = None
     # Set = reached and spent: the goal leaves the cascade and its sources are
     # retired. Cleared = back in the cascade, with no sources.
     completed_at: date_ | None = None
@@ -1553,11 +1562,44 @@ class SavingsGoalSource(ORMBase):
     # Set = that holding inside the account, valued from the caches.
     asset_id: UUID | None = None
     asset: Asset | None = None
+    # A PAC's product: what to buy each month and on which day, and a pause
+    # (from paused_since until resume_on, excluded; open-ended without it).
+    monthly_amount: Decimal | None = None
+    purchase_day: int | None = None
+    paused_since: date_ | None = None
+    resume_on: date_ | None = None
+
+
+PacAmount = Annotated[Decimal, Field(gt=0, max_digits=18, decimal_places=2)]
+PurchaseDay = Annotated[int, Field(ge=1, le=31)]
 
 
 class SavingsGoalSourceCreate(BaseModel):
     account_id: UUID
     asset_id: UUID | None = None
+    # A product not held yet (a PAC starting): looked up, or created, by
+    # symbol like a portfolio buy. Exclusive with asset_id.
+    symbol: str | None = Field(
+        default=None, min_length=1, max_length=20, pattern=r"^[A-Za-z0-9][A-Za-z0-9.\-=^]*$"
+    )
+    asset_type: AssetType | None = None
+    # A PAC product (PAC goals only, both or neither).
+    monthly_amount: PacAmount | None = None
+    purchase_day: PurchaseDay | None = None
+
+
+class SavingsGoalSourceUpdate(BaseModel):
+    """
+    A PAC product's plan and pause; only the fields sent change. A holding
+    linked without a plan needs both amount and day to become a product.
+    Pause: paused_since (+ resume_on, or none = until resumed). Resume:
+    resume_on alone (today, say), or both null to forget the pause.
+    """
+
+    monthly_amount: PacAmount | None = None
+    purchase_day: PurchaseDay | None = None
+    paused_since: date_ | None = None
+    resume_on: date_ | None = None
 
 
 class SavingsGoal(ORMBase):
@@ -1569,6 +1611,9 @@ class SavingsGoal(ORMBase):
     target_months: Decimal | None = None
     target_amount: Decimal | None = None
     target_date: date_ | None = None
+    pac: bool = False
+    # A PAC's monthly amount: the sum of its products (None otherwise).
+    monthly_contribution: Decimal | None = None
     completed_at: date_ | None = None
     sources: list[SavingsGoalSource] = Field(default_factory=list)
     deleted_at: datetime | None = None
@@ -1582,6 +1627,39 @@ class SavingsGoal(ORMBase):
         if isinstance(value, list):
             return [s for s in value if getattr(s, "deleted_at", None) is None]
         return value
+
+
+class PacProductStatus(str, Enum):
+    done = "done"  # bought, at least PAC_DONE_SHARE of the amount
+    partial = "partial"  # bought, less than that
+    scheduled = "scheduled"  # its day hasn't come (or the grace days after it)
+    late = "late"  # the grace days are over and nothing was bought
+    next_month = "next_month"  # added after this month's day: starts next month
+    paused = "paused"  # its day falls in a pause, and nothing was bought
+
+
+class PacProduct(BaseModel):
+    source_id: UUID
+    account_id: UUID
+    account_name: str
+    asset_id: UUID
+    symbol: str
+    name: str
+    monthly_amount: Decimal
+    purchase_day: int
+    paused_since: date_ | None = None
+    resume_on: date_ | None = None
+    # This month's purchase day: clamped to the month, moved to a working day.
+    due_date: date_
+    # Buys of the product on that account this month, in base currency.
+    bought_amount: Decimal
+    status: PacProductStatus
+    # For the "record the purchase" form: what to send, and the latest cached
+    # quote (in the asset's currency) to prefill the price with.
+    asset_type: str
+    asset_currency: str
+    last_price: Decimal | None = None
+    last_price_date: date_ | None = None
 
 
 class WaterfallStep(BaseModel):
@@ -1620,6 +1698,13 @@ class WaterfallStep(BaseModel):
     # The month the gap closes at `monthly_pace`; None = never at this pace.
     projected_date: date_ | None = None
     on_track: bool | None = None
+    # A PAC: its monthly amount (the sum of its products). `this_month_amount`
+    # is then what this month gets (executed + suggested), which falls short
+    # of it when pillars 1–3 left too little.
+    pac: bool = False
+    monthly_contribution: Decimal | None = None
+    # Each product's purchase this month, read from the portfolio's buys.
+    pac_products: list[PacProduct] = Field(default_factory=list)
 
 
 class WaterfallAction(BaseModel):
@@ -1713,6 +1798,15 @@ class PillarItemKind(str, Enum):
     goal_account_excess = "goal_account_excess"
 
 
+class FreeHolding(BaseModel):
+    account_id: UUID
+    account_name: str
+    asset_id: UUID
+    symbol: str
+    name: str
+    value: Decimal
+
+
 class PillarItem(BaseModel):
     kind: PillarItemKind
     label: str
@@ -1726,6 +1820,9 @@ class PillarItem(BaseModel):
     # amount / months to the due date: what to put aside each month for it.
     monthly: Decimal | None = None
     account_name: str | None = None
+    # `free_holdings` only: the holdings behind the total, so each can be
+    # assigned to a goal from where it is listed.
+    holdings: list[FreeHolding] = Field(default_factory=list)
 
 
 class Pillar(BaseModel):
@@ -1736,7 +1833,8 @@ class Pillar(BaseModel):
     current: Decimal
     gap: Decimal | None = None
     # What to put aside each month to stay on schedule: the dated goals'
-    # required rates plus the items' monthly shares. None = nothing dated.
+    # required rates, the items' monthly shares and pillar 4's fixed monthly
+    # contributions. None = nothing dated or scheduled.
     monthly_required: Decimal | None = None
     steps: list[WaterfallStep]
     items: list[PillarItem]
@@ -1790,6 +1888,31 @@ class SavingsAllocation(ORMBase):
     period_start: date_
     amount_base_currency: Decimal
     created_at: datetime
+
+
+class SavingsAllocationLink(BaseModel):
+    """A giroconto already recorded (the incoming leg), counted for a goal."""
+
+    transaction_id: UUID
+
+
+class GoalTransferRow(BaseModel):
+    # Set = already counts toward the goal; None = could (a giroconto into
+    # one of its accounts this month, counted for no goal).
+    allocation_id: UUID | None = None
+    # The incoming leg.
+    transaction_id: UUID
+    date: date_
+    amount: Decimal
+    currency: str
+    from_account_name: str | None = None
+    description: str | None = None
+
+
+class GoalMonthTransfers(BaseModel):
+    period_start: date_
+    counted: list[GoalTransferRow]
+    candidates: list[GoalTransferRow]
 
 
 class WaterfallExecuteResponse(BaseModel):

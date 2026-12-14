@@ -99,6 +99,11 @@ export function alertText(a: Alert): { title: string; body: string } {
         title: 'Investimenti con il fondo emergenza incompleto',
         body: `Questo mese hai comprato investimenti mentre a «${a.label}» mancano ${money(a.amount, a.currency)}. Di solito si completa prima la riserva.`,
       }
+    case 'pac_purchase_late':
+      return {
+        title: `PAC: acquisto non registrato (${a.label})`,
+        body: `Era previsto il ${on(a.due_date)} su ${a.account_name ?? 'il conto broker'}, mancano ${money(a.amount, a.currency)}. Se l’hai fatto, registralo nel Portafoglio (anche da CSV).`,
+      }
     case 'exposure_data_stale':
       return {
         title: 'Composizione degli ETF da aggiornare',

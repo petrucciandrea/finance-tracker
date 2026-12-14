@@ -256,6 +256,8 @@ export interface TransferCreatePayload {
   amount: string
   date: string
   description?: string | null
+  // Counted as that goal's saving for the month (a PAC paid by hand).
+  goal_id?: string | null
 }
 
 export interface TransactionUpdatePayload {
@@ -763,6 +765,32 @@ export interface SavingsGoalSource {
   // Set = that holding inside the account (valued from the cached price).
   asset_id: string | null
   asset: Asset | null
+  // A PAC's product: what to buy each month and on which day. Optional:
+  // missing while the frontend is ahead of the API.
+  monthly_amount?: string | null
+  purchase_day?: number | null
+  // A pause: from paused_since until resume_on (excluded; null = until resumed).
+  paused_since?: string | null
+  resume_on?: string | null
+}
+
+export interface SavingsGoalSourceCreatePayload {
+  account_id: string
+  asset_id?: string | null
+  // A product not held yet: looked up by symbol, like a portfolio buy.
+  symbol?: string
+  asset_type?: AssetType
+  // A PAC product: both or neither.
+  monthly_amount?: string
+  purchase_day?: number
+}
+
+// Only the fields sent change. Pause: paused_since (+ resume_on). Resume: resume_on alone.
+export interface SavingsGoalSourceUpdatePayload {
+  monthly_amount?: string
+  purchase_day?: number
+  paused_since?: string | null
+  resume_on?: string | null
 }
 
 export interface SavingsGoal {
@@ -777,6 +805,11 @@ export interface SavingsGoal {
   target_date: string | null
   // Reached and spent: out of the cascade, sources retired.
   completed_at: string | null
+  // long_term only: a piano di accumulo. Optional: missing while the
+  // frontend is deployed ahead of the API.
+  pac?: boolean
+  // A PAC's monthly amount: the sum of its products (null otherwise).
+  monthly_contribution?: string | null
   sources: SavingsGoalSource[]
   deleted_at: string | null
 }
@@ -790,6 +823,7 @@ export interface SavingsGoalCreatePayload {
   target_months?: string | null
   target_amount?: string | null
   target_date?: string | null
+  pac?: boolean
 }
 
 export interface SavingsGoalUpdatePayload {
@@ -799,6 +833,7 @@ export interface SavingsGoalUpdatePayload {
   target_months?: string | null
   target_amount?: string | null
   target_date?: string | null
+  pac?: boolean
   completed_at?: string | null
 }
 
@@ -829,6 +864,37 @@ export interface WaterfallStep {
   monthly_pace: string | null
   projected_date: string | null
   on_track: boolean | null
+  // A PAC: its monthly amount (the sum of its products); this_month_amount is
+  // then what this month gets (below it when pillars 1–3 left too little).
+  pac?: boolean
+  monthly_contribution?: string | null
+  // Each product's purchase this month, read from the portfolio's buys.
+  pac_products?: PacProduct[]
+}
+
+export type PacProductStatus = 'done' | 'partial' | 'scheduled' | 'late' | 'next_month' | 'paused'
+
+export interface PacProduct {
+  source_id: string
+  account_id: string
+  account_name: string
+  asset_id: string
+  symbol: string
+  name: string
+  monthly_amount: string
+  purchase_day: number
+  paused_since?: string | null
+  resume_on?: string | null
+  // This month's day: clamped to the month, moved to a working day.
+  due_date: string
+  bought_amount: string
+  status: PacProductStatus
+  // For the purchase form. Optional: missing while the frontend is ahead of the API.
+  asset_type?: AssetType
+  asset_currency?: string
+  // The latest cached quote, in asset_currency.
+  last_price?: string | null
+  last_price_date?: string | null
 }
 
 export interface WaterfallAction {
@@ -860,6 +926,17 @@ export interface PillarItem {
   due_date: string | null
   monthly: string | null
   account_name: string | null
+  // free_holdings only: each holding, so it can be assigned from here.
+  holdings?: FreeHolding[]
+}
+
+export interface FreeHolding {
+  account_id: string
+  account_name: string
+  asset_id: string
+  symbol: string
+  name: string
+  value: string
 }
 
 export interface Pillar {
@@ -901,6 +978,24 @@ export interface SavingsAllocation {
   period_start: string
   amount_base_currency: string
   created_at: string
+}
+
+export interface GoalTransferRow {
+  // Set = counts toward the goal; null = a giroconto that could.
+  allocation_id: string | null
+  // The incoming leg.
+  transaction_id: string
+  date: string
+  amount: string
+  currency: string
+  from_account_name: string | null
+  description: string | null
+}
+
+export interface GoalMonthTransfers {
+  period_start: string
+  counted: GoalTransferRow[]
+  candidates: GoalTransferRow[]
 }
 
 export interface WaterfallExecuteResponse {
@@ -1215,6 +1310,7 @@ export type AlertKind =
   | 'below_min_invested_share'
   | 'investing_without_emergency_fund'
   | 'exposure_data_stale'
+  | 'pac_purchase_late'
 
 /** Structured, so the client words it and formatAmount masks the figures. */
 export interface Alert {

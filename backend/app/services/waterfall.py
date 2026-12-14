@@ -61,6 +61,7 @@ from app.schemas import (
     WaterfallStep,
 )
 from app.services import flat_rate
+from app.services import pac as pac_service
 from app.services.net_worth import (
     account_balances,
     cached_holding_values,
@@ -363,7 +364,8 @@ def compute_waterfall(db: Session, user: User, on_date: date_) -> WaterfallPlan:
         current, unpriced = values.current[goal.id]
         target, unavailable = _goal_target(goal, monthly_primary)
 
-        contribution = goal.monthly_contribution
+        # This month's: a product on pause asks nothing.
+        contribution = goal.contribution_in(period_start.year, period_start.month)
         done = executed.get(goal.id, Decimal("0"))
 
         if cascade_closed or unavailable:
@@ -428,6 +430,13 @@ def compute_waterfall(db: Session, user: User, on_date: date_) -> WaterfallPlan:
                 recurring.get(r.goal.id, Decimal("0")),
                 period_start,
             )
+
+    # The other half of a PAC: whether each product was bought this month.
+    pac_products = pac_service.month_status(db, user, goals, on_date)
+    for step in steps:
+        if step.goal_id in pac_products:
+            step.pac = True
+            step.pac_products = pac_products[step.goal_id]
 
     return WaterfallPlan(
         base_currency=user.base_currency,
@@ -555,7 +564,7 @@ def _recurring_shares(rungs: list[_Rung], quota: Decimal) -> dict[UUID, Decimal]
     for r in rungs:
         if r.unavailable:
             continue
-        contribution = r.goal.monthly_contribution
+        contribution = r.step.monthly_contribution
         if contribution is not None:  # its fixed amount, then the next rung
             take = min(left, contribution)
             if r.target is not None:
@@ -678,7 +687,7 @@ def _action(
     # No amounts in the wording: "Nascondi importi" masks figures on the
     # client, and this text is shown as is.
     if step.monthly_contribution is not None:
-        context = "versamento mensile fisso"
+        context = "versamento mensile del PAC"
     elif step.target_amount:
         context = f"{step.funding_percentage}% del target"
     else:

@@ -424,13 +424,46 @@ filled pillar by pillar, an open-ended goal in pillar 2 or 3 would starve every 
 The other two rules are router-enforced 409s, since neither rule's scope fits a unique index on
 its table.
 
-**Monthly contribution (a PAC).** `savings_goals.monthly_contribution` (long-term only, CHECK +
-422) makes a goal ask that amount a month, less what its allocations already put in this month
-(`allocated_by_goal`), capped at the gap with a fixed target. It **doesn't close the cascade**,
-open-ended or not, so any number of them can sit beside the one residual goal (placed above it).
-Still pillar 4: it only gets what pillars 1–3 leave, and a short month shows as
+**PAC (piano di accumulo).** `savings_goals.pac` (long-term only, CHECK + 422) makes a goal a PAC.
+Its products are goal sources on a holding with `monthly_amount` + `purchase_day` (CHECK: both or
+neither, holdings only). They may be added **before the first purchase**: by `symbol` +
+`asset_type`, looked up like a portfolio buy, on an investment/crypto account. The goal's
+`monthly_contribution` is the **sum of its products**: a model property, never stored, so it can't
+drift. The cascade asks that much a month, less what its allocations already put in this month
+(`allocated_by_goal`), capped at the gap with a fixed target. It **doesn't close the cascade**, open-ended
+or not, so any number of PACs sit beside the one residual goal (placed above it). A PAC without products
+asks nothing. Still pillar 4: it only gets what pillars 1–3 leave, and a short month shows as
 `this_month_amount < monthly_contribution` in the row, never as a banner (early in the month the
-salary may not be in yet). The pillar's `monthly_required` is the sum of the contributions.
+salary may not be in yet). The pillar's `monthly_required` is the sum of the PACs. Turning `pac` off
+keeps the products as plain sources without a plan.
+A product counts in a month (`SavingsGoalSource.is_active_in`, summed by `contribution_in(year,
+month)`, which is what the cascade asks) unless it is paused that month or was added after that
+month's purchase day. The purchase day is always the working day the broker executes on
+(`periods.next_business_day`, moved there from `flat_rate` so the model can use it). The row's statuses
+use the same test, so a product shown as "next month" is never in this month's amount.
+A product can be **paused** (a rebalance): `paused_since` + optional `resume_on` (excluded), dates
+rather than a flag so past months read as they were and a pause can end by itself. A month is paused
+when the pause starts by its end, even after the purchase day ("stop" means this month too), and
+doesn't end by that day. Then the product is out of the month's amount, gets the `paused` status,
+and has no alert and no commitment (bought anyway, it reads as done). A pause doesn't
+redistribute its amount: the UI suggests raising another product to keep the total. A new pause
+overwrites the old one. PATCH `resume_on` alone resumes; on the pause's first day it erases it. A PAC's
+other sources (the cash account, holdings without a plan) are edited in its dialog, so "Fonti collegate"
+isn't in a PAC's menu.
+
+The giroconto is half of it; the purchase is the other half. `services/pac.py:month_status` reads
+each product's buys in the month from `asset_transactions`, on read, like the alerts. So a PAC entered
+mid-month, or a buy imported days later, reads right without a check run once. The day is clamped to
+the month and moved to the next working day (`periods.next_business_day`, as brokers do). The
+statuses are: done (≥ 90% of the amount: whole shares and fees never make it exact), partial,
+scheduled, late (3 days past with nothing bought), next_month (added after this month's day, not
+bought). A missed month is **not** carried over: a PAC is a habit, not a debt. Late → the
+`pac_purchase_late` alert (once per month). Purchases due within 7 days and not made are
+**commitments** of the broker account (base-currency accounts only), so `account_short`/`account_near`
+warn before the day. They are passed to `alerts.commitments` from `build_alerts` only, not from
+`operating_cash`: they never leave pillar 1. Pillar 4's goal form starts as a PAC without a target, and
+the target is labelled as the total value to stop at. A monthly amount typed as the target made a
+running PAC read as reached.
 
 **Giroconti made by hand count too.** A `savings_allocations` row is what makes money "already
 placed" for the quota and a contribution. `services/goal_allocations.py:record_allocation` writes
@@ -801,7 +834,11 @@ the **month in progress**: balances are always today's, so a tax requirement tak
 handed the State's share to the goals. A past month reads on its quota alone. The planning
 page sends today's date, not the 1st, for the month in progress.
 
-Every suggestion is meant to be executable from the cascade. Without a source account in the
+Every suggestion is meant to be executable from the cascade, one row at a time (its own "Esegui")
+or the selected ones as a batch. A PAC product still to buy has "Registra acquisto": the portfolio's
+own buy, prefilled with account, product, today and the latest **cached** quote (`PacProduct.last_price`,
+never a fetch). The quantity is suggested only when the asset is in the base currency. "Execute" means
+*record*: the app has no bank or broker connection, so the transfer and the order are made there. Without a source account in the
 plan the giroconti leave from the operating account with the most cash (`source_is_fallback`),
 and the client lets the user change the source per row. A goal with no account takes a
 destination picked in the row: the execute item then carries both `goal_id` and

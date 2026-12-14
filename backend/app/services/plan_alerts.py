@@ -23,6 +23,7 @@ from app.schemas import (
     AlertRepeat,
     AlertTone,
     ExposureDimension,
+    PacProductStatus,
     PillarKey,
     PillarsResponse,
     PortfolioRuleKind,
@@ -64,6 +65,7 @@ def plan_alerts(db: Session, user: User, today: date_) -> list[Alert]:
     pillars = build_pillars(db, user, today)
     alerts = [
         *_goal_alerts(pillars, today),
+        *_pac_alerts(pillars, month),
         *_horizon_alerts(db, user, today),
         *_emergency_alerts(db, user, pillars, today, month),
     ]
@@ -125,6 +127,29 @@ def _goal_alerts(pillars: PillarsResponse, today: date_) -> list[Alert]:
                     )
                 )
     return alerts
+
+
+def _pac_alerts(pillars: PillarsResponse, month: str) -> list[Alert]:
+    """A PAC product whose purchase day (plus the grace days) passed unbought."""
+    return [
+        Alert(
+            id=f"pac_late:{product.source_id}:{month}",
+            kind="pac_purchase_late",
+            tone=AlertTone.warn,
+            repeat=AlertRepeat.once,
+            label=f"{step.name} · {product.symbol}",
+            due_date=product.due_date,
+            amount=product.monthly_amount - product.bought_amount,
+            currency=pillars.base_currency,
+            account_id=product.account_id,
+            account_name=product.account_name,
+            link="/planning",
+        )
+        for pillar in pillars.pillars
+        for step in pillar.steps
+        for product in step.pac_products
+        if product.status == PacProductStatus.late
+    ]
 
 
 def _horizon_alerts(db: Session, user: User, today: date_) -> list[Alert]:

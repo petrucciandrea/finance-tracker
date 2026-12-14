@@ -32,6 +32,7 @@ from app.schemas import (
     SavingsGoalCreate,
     SavingsGoalKind,
     SavingsGoalSourceCreate,
+    SavingsGoalSourceUpdate,
     SavingsGoalUpdate,
     TargetMode,
     WaterfallExecuteRequest,
@@ -50,9 +51,12 @@ from app.schemas import (
 from app.schemas import (
     Transaction as TransactionSchema,
 )
+from app.services import asset_prices as asset_prices_service
 from app.services import flat_rate as flat_rate_service
 from app.services import goal_allocations
+from app.services import pac as pac_service
 from app.services import waterfall as waterfall_service
+from app.services.asset_prices import AssetPriceUnavailable
 from app.services.net_worth import compute_holding_positions
 from app.services.ownership import get_owned_account
 from app.services.periods import period_bounds
@@ -147,7 +151,7 @@ def _placement_priority(
         dated = [g.priority for g in same if g.target_date]
         if dated:
             return max(dated) + 1
-    tail = [g.priority for g in same if _is_residual(g.target_mode, g.monthly_contribution)]
+    tail = [g.priority for g in same if _is_residual(g.target_mode, g.pac)]
     if tail:
         return min(tail)
     return max((g.priority for g in goals), default=-1) + 1
@@ -174,38 +178,37 @@ def _reject_open_ended_outside_investing(kind: str, target_mode: str) -> None:
         )
 
 
-def _is_residual(target_mode: str, monthly_contribution: Decimal | None) -> bool:
-    """Open-ended with no fixed monthly amount: the goal that takes the rest."""
-    return target_mode == TargetMode.open_ended.value and monthly_contribution is None
+def _is_residual(target_mode: str, pac: bool) -> bool:
+    """Open-ended and not a PAC: the goal that takes the rest."""
+    return target_mode == TargetMode.open_ended.value and not pac
 
 
-def _validate_contribution(kind: str, monthly_contribution: Decimal | None) -> None:
+def _validate_pac(kind: str, pac: bool) -> None:
     """
-    A fixed monthly amount is a PAC: pillar 4's way of investing on a
-    schedule. Elsewhere the goals already have their own pace (a target, a
-    date). The database has the same rule as a CHECK; this makes it a 422.
+    A PAC is pillar 4's way of investing on a schedule. Elsewhere the goals
+    already have their own pace (a target, a date). The database has the
+    same rule as a CHECK; this makes it a 422.
     """
-    if monthly_contribution is not None and kind != SavingsGoalKind.long_term.value:
+    if pac and kind != SavingsGoalKind.long_term.value:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="Only a long-term goal can have a monthly contribution",
+            detail="Only a long-term goal can be a PAC",
         )
 
 
 def _reject_second_open_ended(db: Session, user: User, exclude_goal_id: UUID | None = None) -> None:
     """
-    Only one open-ended rung without a monthly contribution. It absorbs the
-    whole remainder and closes the cascade, so a second one could never
-    receive anything no matter how the priorities are arranged — better a
-    409 than a goal that silently sits at zero forever. Open-ended goals
-    with a contribution take their fixed amount and let the cascade go on,
-    so any number of them can coexist.
+    Only one open-ended rung that isn't a PAC. It absorbs the whole
+    remainder and closes the cascade, so a second one could never receive
+    anything no matter how the priorities are arranged — better a 409 than a
+    goal that silently sits at zero forever. A PAC takes the sum of its
+    products and lets the cascade go on, so any number of them can coexist.
     """
     query = db.query(SavingsGoal).filter(
         SavingsGoal.user_id == user.id,
         SavingsGoal.deleted_at.is_(None),
         SavingsGoal.target_mode == TargetMode.open_ended.value,
-        SavingsGoal.monthly_contribution.is_(None),
+        SavingsGoal.pac.is_(False),
     )
     if exclude_goal_id is not None:
         query = query.filter(SavingsGoal.id != exclude_goal_id)
@@ -239,8 +242,8 @@ def create_goal(
             detail="A new goal's target date must be in the future",
         )
     _reject_open_ended_outside_investing(payload.kind.value, payload.target_mode.value)
-    _validate_contribution(payload.kind.value, payload.monthly_contribution)
-    if _is_residual(payload.target_mode.value, payload.monthly_contribution):
+    _validate_pac(payload.kind.value, payload.pac)
+    if _is_residual(payload.target_mode.value, payload.pac):
         _reject_second_open_ended(db, current_user)
 
     priority = payload.priority
@@ -257,7 +260,7 @@ def create_goal(
         target_months=payload.target_months,
         target_amount=payload.target_amount,
         target_date=payload.target_date,
-        monthly_contribution=payload.monthly_contribution,
+        pac=payload.pac,
     )
     db.add(goal)
     db.commit()
@@ -433,6 +436,8 @@ def update_goal(
 ) -> SavingsGoal:
     goal = _get_owned_goal(db, goal_id, current_user)
     update_data = payload.model_dump(exclude_unset=True)
+    if update_data.get("pac", True) is None:
+        update_data.pop("pac")  # null = not sent
 
     # Validate the resulting row, not the patch: switching target_mode also
     # changes which parameter is required, and the two may arrive together.
@@ -458,11 +463,19 @@ def update_goal(
     if target_mode_value != goal.target_mode:
         # Only on a change: a goal stored that way before the rule still saves.
         _reject_open_ended_outside_investing(goal.kind, target_mode_value)
-    monthly_contribution = update_data.get("monthly_contribution", goal.monthly_contribution)
-    if "monthly_contribution" in update_data:
-        _validate_contribution(goal.kind, monthly_contribution)
-    if _is_residual(target_mode_value, monthly_contribution):
+    pac = update_data.get("pac", goal.pac)
+    if "pac" in update_data:
+        _validate_pac(goal.kind, pac)
+    if _is_residual(target_mode_value, pac):
         _reject_second_open_ended(db, current_user, exclude_goal_id=goal.id)
+    if goal.pac and not pac:
+        # No longer a PAC: its products stay as sources (their value still
+        # counts), without a plan.
+        for source in pac_service.products(goal):
+            source.monthly_amount = None
+            source.purchase_day = None
+            source.paused_since = None
+            source.resume_on = None
 
     completing = goal.completed_at is None and update_data.get("completed_at") is not None
     for field, value in update_data.items():
@@ -496,17 +509,40 @@ def delete_goal(
     db.commit()
 
 
+def _validate_product(goal: SavingsGoal, account_type: str, is_holding: bool) -> None:
+    """A PAC product: a holding (cash isn't bought), on a PAC, at a broker."""
+    if not goal.pac:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Only a PAC's products have a monthly amount and a day",
+        )
+    if not is_holding:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="A PAC product is a product, not an account's cash",
+        )
+    if account_type not in ("investment", "crypto_wallet"):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="A PAC product is bought on an investment or crypto wallet account",
+        )
+
+
 def _link_source(
     db: Session,
     current_user: User,
     goal: SavingsGoal,
     account_id: UUID,
     asset_id: UUID | None = None,
+    plan: tuple[Decimal, int] | None = None,
 ) -> SavingsGoalSource:
     """
     Map an account's cash, or a holding in it, to a goal: shared by the
     sources endpoint and by executing a suggestion for a goal that had no
     account yet. Flushes, never commits — the caller owns the transaction.
+
+    With a `plan` (amount, day) the holding is a PAC product, which may not
+    be held yet: a PAC starts before its first purchase.
     """
     if goal.completed_at is not None:
         raise HTTPException(
@@ -521,11 +557,13 @@ def _link_source(
             detail=f"The account «{account.name}» is closed",
         )
 
+    if plan is not None:
+        _validate_product(goal, account.type, asset_id is not None)
     if asset_id is not None:
         if db.get(Asset, asset_id) is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Asset not found")
         position = compute_holding_positions(db, current_user).get((account.id, asset_id))
-        if position is None or position["quantity"] <= 0:
+        if plan is None and (position is None or position["quantity"] <= 0):
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="This account holds no position in that product",
@@ -546,10 +584,13 @@ def _link_source(
         )
     )
     if asset_id is not None:
-        if query.filter(SavingsGoalSource.asset_id == asset_id).first() is not None:
+        taken = query.filter(SavingsGoalSource.asset_id == asset_id).first()
+        if taken is not None:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="This already funds another savings goal",
+                detail="This is already linked to this goal"
+                if taken.goal_id == goal.id
+                else "This already funds another savings goal",
             )
     elif (
         query.filter(
@@ -583,7 +624,13 @@ def _link_source(
 
     # Through the relationship, so `goal.sources` already lists it: executing a
     # suggestion links the account and then checks the giroconto lands on it.
-    source = SavingsGoalSource(goal=goal, account_id=account_id, asset_id=asset_id)
+    source = SavingsGoalSource(
+        goal=goal,
+        account_id=account_id,
+        asset_id=asset_id,
+        monthly_amount=plan[0] if plan else None,
+        purchase_day=plan[1] if plan else None,
+    )
     db.add(source)
     db.flush()
     return source
@@ -601,7 +648,95 @@ def add_source(
     current_user: User = Depends(get_current_user),
 ) -> SavingsGoalSource:
     goal = _get_owned_goal(db, goal_id, current_user)
-    source = _link_source(db, current_user, goal, payload.account_id, payload.asset_id)
+    if (payload.monthly_amount is None) != (payload.purchase_day is None):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="A PAC product needs both a monthly amount and a day",
+        )
+    plan = (
+        (payload.monthly_amount, payload.purchase_day)
+        if payload.monthly_amount is not None and payload.purchase_day is not None
+        else None
+    )
+    asset_id = payload.asset_id
+    if payload.symbol is not None:
+        if asset_id is not None or payload.asset_type is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Give either asset_id, or symbol with asset_type",
+            )
+        if plan is not None:
+            # Before the lookup, which may write an asset row and call out.
+            account = get_owned_account(db, payload.account_id, current_user)
+            _validate_product(goal, account.type, is_holding=True)
+        try:
+            # As a portfolio buy does: the price checks the symbol exists,
+            # and caches a quote for the holding once it is bought.
+            asset = asset_prices_service.find_or_create_asset(
+                db, payload.symbol, payload.asset_type.value
+            )
+            asset_prices_service.get_price(db, asset, date_.today())
+        except AssetPriceUnavailable as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
+            ) from exc
+        asset_id = asset.id
+    source = _link_source(db, current_user, goal, payload.account_id, asset_id, plan)
+    db.commit()
+    db.refresh(source)
+    return source
+
+
+@router.patch("/goals/{goal_id}/sources/{source_id}", response_model=SavingsGoalSourceSchema)
+def update_source(
+    goal_id: UUID,
+    source_id: UUID,
+    payload: SavingsGoalSourceUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> SavingsGoalSource:
+    """
+    A PAC product's amount, day and pause; also makes a linked holding a
+    product. Validates the resulting row, as the goal's PATCH does.
+    """
+    goal = _get_owned_goal(db, goal_id, current_user)
+    source = next((s for s in goal.sources if s.id == source_id and s.deleted_at is None), None)
+    if source is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Source not found")
+    _validate_product(goal, source.account.type, source.asset_id is not None)
+    data = payload.model_dump(exclude_unset=True)
+
+    amount = data.get("monthly_amount", source.monthly_amount)
+    day = data.get("purchase_day", source.purchase_day)
+    if amount is None or day is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="A PAC product needs both a monthly amount and a day",
+        )
+
+    paused_since = data.get("paused_since", source.paused_since)
+    resume_on = data.get("resume_on", source.resume_on)
+    if data.get("paused_since") is not None and "resume_on" not in data:
+        resume_on = None  # a new pause lasts until resumed, unless told otherwise
+    if resume_on is not None:
+        if paused_since is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Only a paused product can be resumed",
+            )
+        if resume_on <= paused_since:
+            if "paused_since" in data:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="A pause must end after it starts",
+                )
+            # Resumed the day it was paused: as if it never was.
+            paused_since = resume_on = None
+
+    source.monthly_amount = amount
+    source.purchase_day = day
+    source.paused_since = paused_since
+    source.resume_on = resume_on
     db.commit()
     db.refresh(source)
     return source

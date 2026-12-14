@@ -675,7 +675,7 @@ def test_free_holdings_are_listed_one_by_one_and_can_be_assigned(
         name="PAC",
         kind="long_term",
         target_mode="open_ended",
-        monthly_contribution="150.00",
+        pac=True,
     )
 
     _no_network(monkeypatch)
@@ -686,11 +686,19 @@ def test_free_holdings_are_listed_one_by_one_and_can_be_assigned(
         ("XEON.DE", Decimal("200.00")),
     ]
     assert free["holdings"][0]["account_name"] == "Broker"
-    # The PAC's fixed amount is what pillar 4 asks each month.
-    assert Decimal(investing["monthly_required"]) == Decimal("150.00")
 
-    assert _map(client, headers, pac["id"], broker["id"], vwce).status_code == 201
+    linked = _map(client, headers, pac["id"], broker["id"], vwce)
+    assert linked.status_code == 201
+    # A holding already linked becomes one of the PAC's products.
+    planned = client.patch(
+        f"{GOALS_URL}/{pac['id']}/sources/{linked.json()['id']}",
+        json={"monthly_amount": "150.00", "purchase_day": 31},
+        headers=headers,
+    )
+    assert planned.status_code == 200, planned.text
     investing = _pillar(client.get(PILLARS_URL, headers=headers).json(), "investing")
+    # The PAC's monthly amount is what pillar 4 asks each month.
+    assert Decimal(investing["monthly_required"]) == Decimal("150.00")
     free = next(i for i in investing["items"] if i["kind"] == "free_holdings")
     assert [h["symbol"] for h in free["holdings"]] == ["XEON.DE"]
     assert Decimal(free["available"]) == Decimal("200.00")

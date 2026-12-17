@@ -4,12 +4,17 @@ what-if simulator.
 
 Three decisions worth knowing before reading the code:
 
-- **The income base is the period's real income**, not a declared salary,
-  so every figure here moves with what actually landed in the accounts.
-  `necessity.income_total` already clamps it at zero and drops categories
-  opted out of the base. For a P.IVA forfettaria it stays *gross*: taxes
-  are on the cash basis, an `expense` in the month the F24 is paid. Netting
-  them from income as well would count them twice.
+- **The income base is the period's real income, net of P.IVA taxes**,
+  not a declared salary, so every figure here moves with what actually
+  landed in the accounts. `necessity.income_total` already clamps it at zero
+  and drops categories opted out of the base; `necessity.flat_rate_taxes`
+  takes off what the F24s will ask on each invoice collected (imposta, INPS,
+  a first year's advances, the bollo), in the month of the collection. The
+  F24 payments are then left out of the spend, or every tax would count
+  twice. It was gross once, with the taxes as spend in the F24's month: a
+  month of invoices read as savings that were the State's, June and
+  November read as losses, and the F24s inflated every spend average, the
+  emergency fund's target included, for money the provision already held.
 
 - **Unclassified spend is never folded into a bucket.** It is reported
   alongside a coverage percentage, because a plan computed over half-
@@ -46,6 +51,7 @@ from app.schemas import (
 from app.services.necessity import (
     UNCLASSIFIED,
     classification_coverage,
+    flat_rate_taxes,
     income_by_category,
     income_total,
     spend_by_necessity,
@@ -79,13 +85,34 @@ _PERCENTAGE_FIELD = {
 }
 
 
+@dataclass(frozen=True)
+class IncomeBase:
+    gross: Decimal
+    # P.IVA taxes on the invoices collected in the period (an estimate, see
+    # `necessity.flat_rate_taxes`). Zero for everyone else: a salary lands net.
+    taxes: Decimal
+
+    @property
+    def net(self) -> Decimal:
+        # Clamped like the gross: a negative base would invert the quota.
+        return max(Decimal("0"), self.gross - self.taxes)
+
+
+def income_components(
+    db: Session, user: User, *, date_from: date_, date_to: date_
+) -> IncomeBase:
+    return IncomeBase(
+        gross=income_total(db, user, date_from=date_from, date_to=date_to),
+        taxes=flat_rate_taxes(db, user, date_from=date_from, date_to=date_to),
+    )
+
+
 def income_base(db: Session, user: User, *, date_from: date_, date_to: date_) -> Decimal:
     """
-    The allocation model's denominator: the period's income, P.IVA taxes
-    included. They are spend when the F24 is paid (an `expense` in "Tasse"),
-    so a month with an F24 reads heavy and one with only invoices reads light.
+    The allocation model's denominator: the period's income net of P.IVA
+    taxes. The F24 that pays them is not spend (`necessity.is_tax_payment`).
     """
-    return income_total(db, user, date_from=date_from, date_to=date_to)
+    return income_components(db, user, date_from=date_from, date_to=date_to).net
 
 
 def get_or_create_plan(db: Session, user: User) -> AllocationPlan:
@@ -139,7 +166,8 @@ def allocation_between(
     """
     plan = get_or_create_plan(db, user)
 
-    income = income_base(db, user, date_from=period_start, date_to=period_end)
+    components = income_components(db, user, date_from=period_start, date_to=period_end)
+    income = components.net
     buckets = spend_by_necessity(db, user, date_from=period_start, date_to=period_end)
 
     unclassified = buckets.get(UNCLASSIFIED, Decimal("0"))
@@ -174,6 +202,8 @@ def allocation_between(
         period_start=period_start,
         period_end=period_end,
         income_total=_quantize_money(income),
+        income_gross=_quantize_money(components.gross),
+        income_taxes=_quantize_money(components.taxes),
         buckets=statuses,
         unclassified_amount=_quantize_money(unclassified),
         classification_coverage=classification_coverage(buckets),

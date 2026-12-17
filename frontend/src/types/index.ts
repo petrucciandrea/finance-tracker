@@ -693,9 +693,14 @@ export interface AllocationStatus {
   base_currency: string
   period_start: string
   period_end: string
-  // The plan's base: the month's income, gross of P.IVA taxes (they are
-  // spend, in "Tasse", in the month an F24 is paid).
+  // The plan's base: the month's income net of P.IVA taxes
+  // (income_gross − income_taxes). F24s paid are not spend.
   income_total: string
+  // Optional only for the deploy window (the frontend ships first): missing =
+  // gross equals the base and no taxes.
+  income_gross?: string
+  // What the F24s will take on the invoices collected (estimate).
+  income_taxes?: string
   buckets: AllocationBucketStatus[]
   unclassified_amount: string
   classification_coverage: number

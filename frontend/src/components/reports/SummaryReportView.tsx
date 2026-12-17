@@ -123,7 +123,10 @@ function SummaryBody({ report }: { report: SummaryReport }) {
   const base = report.base_currency
   const spend = toNumber(report.spend_total)
   const planBase = toNumber(report.allocation.income_total)
-  const outsidePlan = toNumber(report.income_total) - planBase
+  // Missing during the deploy window: then the base is the gross.
+  const taxes = toNumber(report.allocation.income_taxes)
+  const gross = report.allocation.income_gross !== undefined ? toNumber(report.allocation.income_gross) : planBase
+  const outsidePlan = toNumber(report.income_total) - gross
   const groups = groupByParent(report.expense_by_category)
 
   return (
@@ -140,6 +143,14 @@ function SummaryBody({ report }: { report: SummaryReport }) {
           ricevuti non sono entrate. Il risparmio è calcolato sulle entrate considerate dal piano.
         </p>
       </Card>
+
+      {taxes > 0 && (
+        <Notice tone="info">
+          {formatAmount(taxes, base)} {base} di imposte, contributi INPS e bollo stimati sulle fatture incassate (acconti del
+          primo anno compresi) sono tolti dalle entrate: il piano lavora sulle entrate nette, {formatAmount(planBase, base)}{' '}
+          {base}. Gli F24 pagati non contano tra le uscite.
+        </Notice>
+      )}
 
       {outsidePlan > 0 && (
         <Notice tone="info">

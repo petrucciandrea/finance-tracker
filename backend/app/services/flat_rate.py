@@ -733,6 +733,35 @@ def provision_rate_on(ledger: Ledger, day: date_) -> Decimal:
     return suggested_rate_on(ledger, day)
 
 
+def needed_rate_on(ledger: Ledger, day: date_) -> Decimal:
+    """
+    The share of a euro collected on `day` that the F24s will take: its year's
+    imposta + INPS, plus the next year's advances on it where this year's
+    don't already cover them (a first year: ~45% at 78%/5%/26.23%). The
+    suggestion's own figure, before margin and rounding, so the planning's net
+    income is the expected one, not the prudent one.
+
+    By the collection date, unlike `provision_rate_on`: the provision rate has
+    to be known when the invoice is written, while this is read after the
+    money is in, and the taxes (and the advances they trigger) follow the
+    year it was collected in. The user's own provision rates are left out:
+    they say how much to set aside, not how much is owed.
+    """
+    switch = provision_switch_date(ledger, day.year)
+    if switch is not None and day > switch:
+        return steady_provision_rate(ledger, day.year).needed_rate
+    return suggest_provision_rate(ledger, day.year).needed_rate
+
+
+def taxes_on_collection(invoice: Invoice, rate: Decimal) -> Decimal:
+    """
+    What one collected invoice leaves to the State, in EUR: `rate`
+    (`needed_rate_on` its collection) on the whole revenue, plus the €2 bollo
+    it owes, which the client paid as part of that revenue.
+    """
+    return invoice_total(invoice) * rate + stamp_duty_amount(invoice)
+
+
 # ---------------------------------------------------------------------------
 # F24 deadlines
 # ---------------------------------------------------------------------------

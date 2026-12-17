@@ -1435,9 +1435,13 @@ class AllocationStatus(BaseModel):
     base_currency: str
     period_start: date_
     period_end: date_
-    # The base every bucket is computed on: the period's income, gross of
-    # P.IVA taxes (cash basis: they are spend in the month an F24 is paid).
+    # The base every bucket is computed on: the period's income net of P.IVA
+    # taxes (`income_gross` − `income_taxes`). The F24s are not spend.
     income_total: Decimal
+    income_gross: Decimal
+    # What the F24s will take on the invoices collected in the period:
+    # imposta, INPS, a first year's advances, the bollo. 0 without invoices.
+    income_taxes: Decimal
     buckets: list[AllocationBucketStatus]
     # Spend whose category (and its parent) carry no necessity level. Kept
     # out of the buckets on purpose: folding it into `primary` would make an
@@ -1750,9 +1754,10 @@ class WaterfallPlan(BaseModel):
     # Pillar 1's surplus: what the operating accounts hold beyond their target
     # and the debits scheduled from them. None while the target is unknown.
     operating_surplus: Decimal | None = None
-    # What the cascade distributed: the larger of the quota still to place and
-    # the surplus (the quota's money already sits in that surplus, so the two
-    # are not added).
+    # What the cascade distributed: the larger of the quota still to place
+    # (plus the tax provision's gap, owed on top of a quota taken on net
+    # income) and the surplus (that money already sits in the surplus, so the
+    # two are not added).
     budget: Decimal = Decimal("0")
     tax_provision: TaxProvisionRung | None = None
     # Where the suggested giroconti leave from: the plan's account, or (no
@@ -2283,7 +2288,7 @@ class SummaryCategoryRow(BaseModel):
 
 class SummaryMonthRow(BaseModel):
     month: date_  # first day
-    income: Decimal  # the plan's base, as in `allocation.income_total`
+    income: Decimal  # the plan's base (net of P.IVA taxes), as `allocation.income_total`
     spend: Decimal
     savings: Decimal  # income − spend
 

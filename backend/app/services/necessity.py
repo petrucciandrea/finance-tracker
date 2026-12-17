@@ -20,6 +20,12 @@ Three rules this module exists to enforce:
 3. **Signs are flipped at the boundary.** Expenses are stored negative;
    every function here returns positive magnitudes, so callers never have
    to remember which way round a "spend" is.
+
+4. **P.IVA taxes are taken off the income, not added to the spend.** An
+   invoice's collection counts net of what the F24s will take on it
+   (`flat_rate_taxes`), and the F24 movements themselves are left out of the
+   spend: they pay a debt the income was already netted of. Counting both,
+   or neither, would get every tax twice or never.
 """
 
 from datetime import date as date_
@@ -27,10 +33,11 @@ from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func
+from sqlalchemy import exists, func
 from sqlalchemy.orm import Session, aliased
 
-from app.models import Account, Category, Transaction, User
+from app.models import Account, Category, Invoice, TaxPayment, Transaction, User
+from app.services import flat_rate
 from app.services.credits import counts_as_income, income_counted_base, net_expense_base
 
 # The bucket key used for spend whose category carries no necessity level
@@ -39,6 +46,19 @@ from app.services.credits import counts_as_income, income_counted_base, net_expe
 # whole point is that unclassified spend stays visible instead of being
 # folded into 'primary'.
 UNCLASSIFIED = None
+
+
+def is_tax_payment() -> Any:
+    """
+    SQL filter: the movement pays an F24 line (written or linked from the
+    "Fatture" page). Not spend for the plan: the income it is owed on was
+    counted net of it (rule 4). A "Tasse" expense the user never recorded as
+    a payment stays spend, as with any other tax (IMU, bollo auto).
+    """
+    return exists().where(
+        TaxPayment.transaction_id == Transaction.id,
+        TaxPayment.deleted_at.is_(None),
+    )
 
 
 def _effective_necessity_expression(category: Any, parent: Any) -> Any:
@@ -75,6 +95,7 @@ def spend_by_necessity(
             Account.user_id == user.id,
             Transaction.deleted_at.is_(None),
             Transaction.type == "expense",
+            ~is_tax_payment(),
             Transaction.date >= date_from,
             Transaction.date <= date_to,
         )
@@ -119,6 +140,7 @@ def spend_by_necessity_and_category(
             Account.user_id == user.id,
             Transaction.deleted_at.is_(None),
             Transaction.type == "expense",
+            ~is_tax_payment(),
             Transaction.date >= date_from,
             Transaction.date <= date_to,
         )
@@ -158,23 +180,76 @@ def income_total(db: Session, user: User, *, date_from: date_, date_to: date_) -
         db.query(func.coalesce(func.sum(income_counted_base()), 0))
         .join(Account, Account.id == Transaction.account_id)
         .outerjoin(category, category.id == Transaction.category_id)
-        .filter(
-            Account.user_id == user.id,
-            Transaction.deleted_at.is_(None),
-            Transaction.type == "income",
-            # Somebody paying back money fronted for them is cash, not income —
-            # except what they handed over above the credit.
-            counts_as_income(),
-            Transaction.date >= date_from,
-            Transaction.date <= date_to,
-            # A transaction with no category can't be opted out, so NULL
-            # must pass rather than being swallowed by the comparison.
-            func.coalesce(category.excluded_from_income_base, False).is_(False),
-        )
+        .filter(*_income_base_conditions(user, category, date_from, date_to))
         .scalar()
     )
 
     return max(Decimal("0"), Decimal(str(total)))
+
+
+def _income_base_conditions(
+    user: User, category: Any, date_from: date_, date_to: date_
+) -> list[Any]:
+    """The rows `income_total` counts. Shared with `flat_rate_taxes`, so an
+    invoice's taxes come off the base exactly when its income is in it."""
+    return [
+        Account.user_id == user.id,
+        Transaction.deleted_at.is_(None),
+        Transaction.type == "income",
+        # Somebody paying back money fronted for them is cash, not income —
+        # except what they handed over above the credit.
+        counts_as_income(),
+        Transaction.date >= date_from,
+        Transaction.date <= date_to,
+        # A transaction with no category can't be opted out, so NULL
+        # must pass rather than being swallowed by the comparison.
+        func.coalesce(category.excluded_from_income_base, False).is_(False),
+    ]
+
+
+def flat_rate_taxes(db: Session, user: User, *, date_from: date_, date_to: date_) -> Decimal:
+    """
+    What the F24s will take on the invoices whose collection `income_total`
+    counts in the range, in base currency: imposta, INPS, the next year's
+    advances where they aren't covered yet, the bollo (see
+    `flat_rate.needed_rate_on`). Dated with the income movement, so the
+    deduction lands in the same month as the money.
+
+    An estimate, by design: the year's exact figure (with the INPS deduction
+    and the real advances) is `tax_liability`, which net worth uses. The plan
+    only needs to stop counting the State's share as the user's.
+
+    Converted at the movement's frozen rate (invoices are in EUR), like the
+    income itself, so a past month never reads a live rate.
+    """
+    category = aliased(Category)
+    rows = (
+        db.query(Invoice, Transaction.exchange_rate)
+        .join(Transaction, Transaction.id == Invoice.transaction_id)
+        .join(Account, Account.id == Transaction.account_id)
+        .outerjoin(category, category.id == Transaction.category_id)
+        .filter(
+            Invoice.user_id == user.id,
+            Invoice.deleted_at.is_(None),
+            Invoice.collected_on.isnot(None),
+            *_income_base_conditions(user, category, date_from, date_to),
+        )
+        .all()
+    )
+    if not rows:
+        return Decimal("0")
+
+    ledger = flat_rate.load_ledger(db, user)
+    rates: dict[date_, Decimal] = {}
+    total = Decimal("0")
+    for invoice, exchange_rate in rows:
+        day = invoice.collected_on
+        assert day is not None  # filtered above
+        if day not in rates:
+            rates[day] = flat_rate.needed_rate_on(ledger, day)
+        taxes = flat_rate.taxes_on_collection(invoice, rates[day])
+        total += taxes * Decimal(str(exchange_rate))
+    return total
 
 
 def income_by_category(

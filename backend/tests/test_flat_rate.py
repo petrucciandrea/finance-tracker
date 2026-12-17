@@ -890,8 +890,17 @@ def test_a_product_not_held_in_the_account_is_refused(client: TestClient, header
 
 
 # ---------------------------------------------------------------------------
-# Planning: cash basis, the income is gross and the F24 is spend
+# Planning: the income is net of the taxes, and the F24 is not spend
 # ---------------------------------------------------------------------------
+
+# 1000 + 4% rivalsa + €2 bollo, collected in March 2025.
+GROSS = Decimal("1042.00")
+# A first year (nothing collected before, no start date): each euro owes its
+# own load, 78% × (5% + 26.23%) = 24.3594%, plus next year's advances on it,
+# 78% × (5% + 80% × 26.23%) = 20.2675%. Before margin and rounding: 44.63%.
+FIRST_YEAR_RATE = Decimal("0.4463")
+FIRST_YEAR_TAXES = GROSS * FIRST_YEAR_RATE + Decimal("2")  # + the bollo it owes
+
 
 def _march_with_an_invoice(client: TestClient, headers: dict, account: dict) -> None:
     invoice = _invoice(client, headers)
@@ -930,37 +939,128 @@ def _pay_f24(client: TestClient, headers: dict, account: dict, **extra: object) 
     return response.json()
 
 
-def test_the_allocation_model_runs_on_gross_income(
+def _allocation(client: TestClient, headers: dict, on: str) -> dict:
+    response = client.get(f"/api/v1/planning/allocation-status?date={on}", headers=headers)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _money(value: Decimal) -> Decimal:
+    return value.quantize(Decimal("0.01"))
+
+
+def test_the_needed_rate_is_the_suggestion_before_margin() -> None:
+    first = _ledger()
+    assert service.needed_rate_on(first, date(2025, 3, 15)) == FIRST_YEAR_RATE
+    # Margin and rounding to 5% are the provision's prudence, not the debt.
+    assert service.suggest_provision_rate(first, 2025).suggested_rate == Decimal("0.5500")
+
+    # An activity that started before the app knew it: the advances it pays
+    # track its income, so a euro owes only its own load.
+    steady = _ledger(activity_start=date(2020, 1, 1))
+    assert service.needed_rate_on(steady, date(2025, 3, 15)) == Decimal("0.2436")
+
+    # The second year, after the first declaration: the steady load too.
+    second = _ledger(
+        invoices=[_collected("10000", date(2024, 9, 1))], activity_start=date(2024, 6, 1)
+    )
+    assert service.needed_rate_on(second, date(2025, 7, 1)) == Decimal("0.2436")
+    assert service.needed_rate_on(second, date(2025, 3, 1)) > Decimal("0.2436")
+
+
+def test_the_allocation_model_runs_on_income_net_of_taxes(
     client: TestClient, headers: dict, account: dict
 ) -> None:
     _march_with_an_invoice(client, headers, account)
-    status = client.get(
-        "/api/v1/planning/allocation-status?date=2025-03-31", headers=headers
-    ).json()
+    status = _allocation(client, headers, "2025-03-31")
 
-    # 1042 collected: the taxes on it are not spend until an F24 pays them.
-    assert Decimal(status["income_total"]) == Decimal("1042.00")
+    assert Decimal(status["income_gross"]) == GROSS
+    assert Decimal(status["income_taxes"]) == _money(FIRST_YEAR_TAXES)
+    net = GROSS - FIRST_YEAR_TAXES
+    assert Decimal(status["income_total"]) == _money(net)
     savings = next(b for b in status["buckets"] if b["bucket"] == "savings")
-    assert Decimal(savings["actual_amount"]) == Decimal("942.00")  # 1042 − 100 spent
+    assert Decimal(savings["actual_amount"]) == _money(net - Decimal("100"))
+    primary = next(b for b in status["buckets"] if b["bucket"] == "primary")
+    assert Decimal(primary["target_amount"]) == _money(net / 2)
+
+    # The survival budget's income is the same net figure.
+    survival = client.get(
+        "/api/v1/planning/survival-budget?date=2025-04-15", headers=headers
+    ).json()
+    assert Decimal(survival["monthly_income"]) == _money(net)
 
 
-def test_the_waterfall_quota_is_on_gross_income(
+def test_an_established_activity_owes_only_the_load(
+    client: TestClient, headers: dict, account: dict
+) -> None:
+    settings = client.patch(
+        f"{URL}/settings", json={"activity_start_date": "2020-01-01"}, headers=headers
+    )
+    assert settings.status_code == 200, settings.text
+    _march_with_an_invoice(client, headers, account)
+    status = _allocation(client, headers, "2025-03-31")
+
+    assert Decimal(status["income_taxes"]) == _money(GROSS * Decimal("0.2436") + 2)
+
+
+def test_income_without_invoices_is_untouched(
+    client: TestClient, headers: dict, account: dict
+) -> None:
+    _income(client, headers, account["id"], "2000.00", "2025-03-27")
+    status = _allocation(client, headers, "2025-03-31")
+
+    assert Decimal(status["income_total"]) == Decimal("2000.00")
+    assert Decimal(status["income_gross"]) == Decimal("2000.00")
+    assert Decimal(status["income_taxes"]) == Decimal("0.00")
+
+
+def test_an_invoice_outside_the_income_base_takes_nothing_off(
+    client: TestClient, headers: dict, account: dict
+) -> None:
+    excluded = client.post(
+        "/api/v1/categories",
+        json={"name": "Altro", "type": "income", "excluded_from_income_base": True},
+        headers=headers,
+    ).json()
+    invoice = _invoice(client, headers)
+    collected = _collect(
+        client,
+        headers,
+        invoice["id"],
+        collected_on="2025-03-15",
+        account_id=account["id"],
+        category_id=excluded["id"],
+    )
+    assert collected.status_code == 200, collected.text
+    _income(client, headers, account["id"], "2000.00", "2025-03-27")
+    status = _allocation(client, headers, "2025-03-31")
+
+    # Its income isn't in the base, so neither are its taxes: 2000 stays 2000.
+    assert Decimal(status["income_total"]) == Decimal("2000.00")
+    assert Decimal(status["income_taxes"]) == Decimal("0.00")
+
+
+def test_the_waterfall_quota_is_on_net_income(
     client: TestClient, headers: dict, account: dict
 ) -> None:
     _march_with_an_invoice(client, headers, account)
     plan = client.get("/api/v1/planning/waterfall?date=2025-03-31", headers=headers).json()
 
-    assert Decimal(plan["income_total"]) == Decimal("1042.00")
-    assert Decimal(plan["savings_quota"]) == Decimal("104.20")
+    # 1042 − 467.0446 = 574.9554; the cascade rounds down, so the
+    # allocations can't exceed it. 10% of that is the quota.
+    assert Decimal(plan["income_total"]) == Decimal("574.95")
+    assert Decimal(plan["savings_quota"]) == Decimal("57.49")
 
 
-def test_an_f24_is_primary_spend_in_the_month_it_is_paid(
+def test_an_f24_is_not_spend_for_the_plan(
     client: TestClient, headers: dict, account: dict
 ) -> None:
     _march_with_an_invoice(client, headers, account)
     before = client.get("/api/v1/portfolio/net-worth", headers=headers).json()
+    march_before = _allocation(client, headers, "2025-03-31")
     payment = _pay_f24(client, headers, account)
 
+    # Still an expense in "Tasse" for the transaction list and the bank's record.
     movement = client.get(
         f"/api/v1/transactions/{payment['transaction_id']}", headers=headers
     ).json()
@@ -970,16 +1070,17 @@ def test_an_f24_is_primary_spend_in_the_month_it_is_paid(
     taxes = next(c for c in categories if c["id"] == movement["category_id"])
     assert (taxes["name"], taxes["necessity_level"]) == ("Tasse", "primary")
 
-    june = client.get(
-        "/api/v1/planning/allocation-status?date=2025-06-30", headers=headers
-    ).json()
+    # But the plan took the taxes off March's income: June spends nothing.
+    june = _allocation(client, headers, "2025-06-30")
     primary = next(b for b in june["buckets"] if b["bucket"] == "primary")
-    assert Decimal(primary["actual_amount"]) == Decimal("40.64")
-    # Counted once: March keeps its gross income, untouched by the payment.
-    march = client.get(
-        "/api/v1/planning/allocation-status?date=2025-03-31", headers=headers
+    assert Decimal(primary["actual_amount"]) == Decimal("0.00")
+    assert _allocation(client, headers, "2025-03-31") == march_before
+    # Nor does it weigh on the averages behind the survival budget.
+    survival = client.get(
+        "/api/v1/planning/survival-budget?date=2025-07-15", headers=headers
     ).json()
-    assert Decimal(march["income_total"]) == Decimal("1042.00")
+    # March to June: the 100 spent in March, over four months.
+    assert Decimal(survival["monthly_total_expenses"]) == Decimal("25.00")
 
     # The balance and the debt drop together: net worth doesn't move.
     after = client.get("/api/v1/portfolio/net-worth", headers=headers).json()
@@ -991,6 +1092,31 @@ def test_an_f24_is_primary_spend_in_the_month_it_is_paid(
         f"/api/v1/transactions/{second['transaction_id']}", headers=headers
     ).json()
     assert again["category_id"] == movement["category_id"]
+
+
+def test_an_unlinked_f24_movement_is_spend_again(
+    client: TestClient, headers: dict, account: dict
+) -> None:
+    _march_with_an_invoice(client, headers, account)
+    payment = _pay_f24(client, headers, account)
+    assert (
+        client.delete(f"{URL}/payments/{payment['id']}", headers=headers).status_code == 204
+    )
+    imported = client.post(
+        "/api/v1/transactions",
+        json={
+            "account_id": account["id"],
+            "amount": "-40.64",
+            "currency": "EUR",
+            "date": "2025-06-30",
+            "type": "expense",
+        },
+        headers=headers,
+    )
+    assert imported.status_code == 201, imported.text
+    june = _allocation(client, headers, "2025-06-30")
+    # A movement nobody recorded as an F24 is ordinary spend ("Varie" here).
+    assert Decimal(june["unclassified_amount"]) == Decimal("40.64")
 
 
 def test_an_f24_takes_an_expense_category_not_a_transfer_one(

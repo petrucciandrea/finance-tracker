@@ -58,6 +58,7 @@ function AllocationTable({ month, today }: { month: Date; today: Date }) {
         status && (
           <span className="text-[13px] text-ink-2 tabular-nums">
             su <b className="text-ink">{formatAmount(status.income_total, status.base_currency)}</b> {status.base_currency} di entrate
+            {toNumber(status.income_taxes) > 0 && ' nette'}
           </span>
         )
       }
@@ -415,12 +416,17 @@ export function PlanningPage() {
   const savings = status?.buckets.find((b) => b.bucket === 'savings')
   const excluded = (status?.income_breakdown ?? []).filter((r) => r.excluded_from_income_base).reduce((s, r) => s + toNumber(r.total_amount_base_currency), 0)
   const income = toNumber(status?.income_total)
+  const taxes = toNumber(status?.income_taxes)
 
   const kpis: Kpi[] = [
     {
-      label: `Entrate ${inProgress ? 'del mese' : `di ${formatMonthName(month)}`}`,
+      label: `Entrate ${taxes > 0 ? 'nette ' : ''}${inProgress ? 'del mese' : `di ${formatMonthName(month)}`}`,
       value: status ? formatAmount(income, currency) : '…',
-      sub: `base del piano · ${formatAmount(excluded, currency)} esclusi`,
+      // The P.IVA taxes come off the income, so the F24s aren't in the spend.
+      sub:
+        taxes > 0
+          ? `lordo ${formatAmount(status?.income_gross, currency)} − ${formatAmount(taxes, currency)} tasse e INPS stimate`
+          : `base del piano · ${formatAmount(excluded, currency)} esclusi`,
     },
     {
       label: inProgress ? 'Spese finora' : 'Spese',

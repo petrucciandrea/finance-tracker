@@ -5,7 +5,7 @@ import { ProgressBar } from '@/components/ui/ProgressBar'
 import { StatusChip } from '@/components/ui/StatusChip'
 import { useAllocationHistory } from '@/hooks/useAllocationHistory'
 import { monthPace } from '@/lib/dates'
-import { formatAmount, formatMonthName, formatMonthShort, formatPercent } from '@/lib/format'
+import { formatAmount, formatMonthName, formatMonthShort, formatPercent, toNumber } from '@/lib/format'
 import { BUCKET_LABELS, bucketKept, bucketStatus, modelLabel, sortBuckets } from '@/lib/planning'
 import type { AllocationBucket, AllocationStatus } from '@/types'
 
@@ -49,7 +49,7 @@ export function MonthPlanCard({ today }: { today: Date }) {
       meta={
         status && (
           <span className="text-[13px] text-ink-2 tabular-nums">
-            Entrate{' '}
+            {toNumber(status.income_taxes) > 0 ? 'Entrate nette' : 'Entrate'}{' '}
             <b className="text-ink">{formatAmount(status.income_total, status.base_currency)}</b> {status.base_currency} · modello{' '}
             {modelLabel(status.buckets)}
           </span>

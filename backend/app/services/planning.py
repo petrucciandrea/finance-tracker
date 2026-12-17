@@ -2,7 +2,7 @@
 The allocation model (50/25/15/10), the survival budget, and the
 what-if simulator.
 
-Three decisions worth knowing before reading the code:
+Four decisions worth knowing before reading the code:
 
 - **The income base is the period's real income, net of P.IVA taxes**,
   not a declared salary, so every figure here moves with what actually
@@ -15,6 +15,11 @@ Three decisions worth knowing before reading the code:
   month of invoices read as savings that were the State's, June and
   November read as losses, and the F24s inflated every spend average, the
   emergency fund's target included, for money the provision already held.
+
+- **A past month reads the plan it had.** The percentages are versioned by
+  month (`allocation_plan_versions`, written by `record_percentages`): an edit
+  applies from the month it is made in, and a range spanning a change takes
+  each part's own percentages (`plan_segments`).
 
 - **Unclassified spend is never folded into a bucket.** It is reported
   alongside a coverage percentage, because a plan computed over half-
@@ -30,13 +35,15 @@ Three decisions worth knowing before reading the code:
 
 from dataclasses import dataclass
 from datetime import date as date_
+from datetime import timedelta
 from decimal import Decimal
 from uuid import UUID
 
 from sqlalchemy import func
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
-from app.models import Account, AllocationPlan, Transaction, User
+from app.models import Account, AllocationPlan, AllocationPlanVersion, Transaction, User
 from app.schemas import (
     AllocationBucket,
     AllocationBucketStatus,
@@ -142,8 +149,98 @@ def get_or_create_plan(db: Session, user: User) -> AllocationPlan:
     return plan
 
 
-def _percentage(plan: AllocationPlan, bucket: AllocationBucket) -> Decimal:
-    return Decimal(str(getattr(plan, _PERCENTAGE_FIELD[bucket])))
+PERCENTAGE_FIELDS = tuple(_PERCENTAGE_FIELD.values())
+
+# `valid_from` of the version that freezes what applied before the first edit:
+# a month earlier than any movement, so every past month finds a version.
+HISTORY_START = date_(1900, 1, 1)
+
+Percentages = dict[AllocationBucket, Decimal]
+
+
+def _percentages(row: AllocationPlan | AllocationPlanVersion) -> Percentages:
+    return {
+        bucket: Decimal(str(getattr(row, field))) for bucket, field in _PERCENTAGE_FIELD.items()
+    }
+
+
+def plan_versions(db: Session, user: User) -> list[AllocationPlanVersion]:
+    """Every version, oldest first. A handful of rows: one per edited month."""
+    return (
+        db.query(AllocationPlanVersion)
+        .filter(AllocationPlanVersion.user_id == user.id)
+        .order_by(AllocationPlanVersion.valid_from)
+        .all()
+    )
+
+
+def _percentages_on(
+    versions: list[AllocationPlanVersion], plan: AllocationPlan, day: date_
+) -> Percentages:
+    """
+    The percentages in force on `day`: the latest version from on or before
+    it. No version at all = the plan was never edited, and the live row is
+    what every month had.
+    """
+    chosen = None
+    for version in versions:
+        if version.valid_from <= day:
+            chosen = version
+    if chosen is None:
+        # Before the first version (it starts at HISTORY_START, so only a row
+        # written some other way): its values are the oldest known.
+        chosen = versions[0] if versions else None
+    return _percentages(chosen if chosen is not None else plan)
+
+
+def percentages_on(db: Session, user: User, plan: AllocationPlan, day: date_) -> Percentages:
+    return _percentages_on(plan_versions(db, user), plan, day)
+
+
+def plan_segments(
+    db: Session, user: User, plan: AllocationPlan, start: date_, end: date_
+) -> list[tuple[date_, date_, Percentages]]:
+    """
+    The inclusive range cut where the percentages change, each part with its
+    own. One part for a month (versions start on a month's first day).
+    """
+    versions = plan_versions(db, user)
+    cuts = sorted({v.valid_from for v in versions if start < v.valid_from <= end})
+    starts = [start, *cuts]
+    segments = []
+    for index, segment_start in enumerate(starts):
+        segment_end = cuts[index] - timedelta(days=1) if index < len(cuts) else end
+        percentages = _percentages_on(versions, plan, segment_start)
+        segments.append((segment_start, segment_end, percentages))
+    return segments
+
+
+def record_percentages(
+    db: Session, user: User, plan: AllocationPlan, new: dict[str, Decimal], today: date_
+) -> None:
+    """
+    Store a change of the four percentages, valid from `today`'s month; the
+    caller then updates the live row and commits. On the first change the
+    percentages until now are written too, from `HISTORY_START`: without a
+    version they were what every month read, and must stay so for the past.
+
+    Upserts (`ON CONFLICT`): a second edit in the same month replaces the
+    first, and two concurrent edits can't collide on the unique month.
+    """
+    def upsert(valid_from: date_, values: dict[str, Decimal], *, replace: bool) -> None:
+        statement = pg_insert(AllocationPlanVersion).values(
+            user_id=user.id, valid_from=valid_from, **values
+        )
+        keys = ["user_id", "valid_from"]
+        if replace:
+            statement = statement.on_conflict_do_update(index_elements=keys, set_=values)
+        else:
+            statement = statement.on_conflict_do_nothing(index_elements=keys)
+        db.execute(statement)
+
+    current = {field: getattr(plan, field) for field in PERCENTAGE_FIELDS}
+    upsert(HISTORY_START, current, replace=False)
+    upsert(month_start(today), new, replace=True)
 
 
 def _quantize_money(amount: Decimal) -> Decimal:
@@ -161,13 +258,29 @@ def allocation_between(
 ) -> AllocationStatus:
     """
     The same split over any inclusive range: the summary report reads a whole
-    year with it. The plan is today's (a plan is prospective and mutable), so a
-    past period is measured against the current percentages.
+    year with it. Each month is measured against the percentages it had: a
+    range spanning a change of plan adds up each part's targets, and reports
+    the resulting share of the income as the bucket's percentage.
     """
     plan = get_or_create_plan(db, user)
+    segments = plan_segments(db, user, plan, period_start, period_end)
 
-    components = income_components(db, user, date_from=period_start, date_to=period_end)
-    income = components.net
+    gross = taxes = income = Decimal("0")
+    targets = {bucket: Decimal("0") for bucket in AllocationBucket}
+    for segment_start, segment_end, percentages in segments:
+        components = income_components(db, user, date_from=segment_start, date_to=segment_end)
+        gross += components.gross
+        taxes += components.taxes
+        income += components.net
+        for bucket in AllocationBucket:
+            targets[bucket] += components.net * percentages[bucket] / Decimal("100")
+    latest = segments[-1][2]
+
+    def percentage(bucket: AllocationBucket) -> Decimal:
+        if len(segments) == 1 or income == 0:
+            return latest[bucket]
+        return (targets[bucket] / income * 100).quantize(Decimal("0.01"))
+
     buckets = spend_by_necessity(db, user, date_from=period_start, date_to=period_end)
 
     unclassified = buckets.get(UNCLASSIFIED, Decimal("0"))
@@ -178,8 +291,8 @@ def allocation_between(
         statuses.append(
             _bucket_status(
                 bucket,
-                percentage=_percentage(plan, bucket),
-                income=income,
+                percentage=percentage(bucket),
+                target=targets[bucket],
                 actual=buckets.get(bucket.value, Decimal("0")),
             )
         )
@@ -191,8 +304,8 @@ def allocation_between(
     statuses.append(
         _bucket_status(
             AllocationBucket.savings,
-            percentage=_percentage(plan, AllocationBucket.savings),
-            income=income,
+            percentage=percentage(AllocationBucket.savings),
+            target=targets[AllocationBucket.savings],
             actual=income - total_spend,
         )
     )
@@ -202,8 +315,8 @@ def allocation_between(
         period_start=period_start,
         period_end=period_end,
         income_total=_quantize_money(income),
-        income_gross=_quantize_money(components.gross),
-        income_taxes=_quantize_money(components.taxes),
+        income_gross=_quantize_money(gross),
+        income_taxes=_quantize_money(taxes),
         buckets=statuses,
         unclassified_amount=_quantize_money(unclassified),
         classification_coverage=classification_coverage(buckets),
@@ -224,9 +337,12 @@ def allocation_between(
 
 
 def _bucket_status(
-    bucket: AllocationBucket, *, percentage: Decimal, income: Decimal, actual: Decimal
+    bucket: AllocationBucket,
+    *,
+    percentage: Decimal,
+    target: Decimal,
+    actual: Decimal,
 ) -> AllocationBucketStatus:
-    target = income * percentage / Decimal("100")
     percentage_used = float(actual / target * 100) if target else 0.0
     return AllocationBucketStatus(
         bucket=bucket,

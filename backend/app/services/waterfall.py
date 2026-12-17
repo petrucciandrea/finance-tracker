@@ -52,6 +52,7 @@ from sqlalchemy.orm import Session, selectinload
 from app.models import Account, SavingsAllocation, SavingsGoal, User
 from app.schemas import (
     AccountAmount,
+    AllocationBucket,
     SavingsGoalKind,
     TargetMode,
     TaxProvisionRung,
@@ -74,6 +75,7 @@ from app.services.planning import (
     average_monthly_primary_expenses,
     get_or_create_plan,
     income_base,
+    percentages_on,
 )
 
 # A rung counts as funded here rather than at exactly 100% — see the
@@ -252,7 +254,9 @@ def compute_waterfall(db: Session, user: User, on_date: date_) -> WaterfallPlan:
     # Net of P.IVA taxes: the quota is a share of what is the user's. The
     # State's share is moved by the tax-provision rung, on top of the quota.
     income = income_base(db, user, date_from=period_start, date_to=period_end)
-    quota = _quantize(income * Decimal(str(plan.pct_savings)) / Decimal("100"))
+    # The month's own percentage: editing the plan later doesn't rewrite it.
+    pct_savings = percentages_on(db, user, plan, period_start)[AllocationBucket.savings]
+    quota = _quantize(income * pct_savings / Decimal("100"))
     allocated_already = allocated_in_period(db, user, period_start)
     # Clamped: deleting an income after executing its transfers would
     # otherwise make the remainder negative and invert the cascade.

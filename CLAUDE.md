@@ -387,15 +387,25 @@ an emergency-fund target that look plausible and are wrong.
 of the allocation model's denominator — CSV import types rows by sign alone, so they all
 arrive as `income`.
 
-### The allocation plan is mutable; budgets are not
+### The allocation plan is mutable, but a past month keeps its percentages
 `allocation_plans` is get-or-created with the 50/25/15/10 preset on first read, and has
 **no unique index on `user_id`** on purpose: that would turn two concurrent first reads
 into a 500, whereas the "Varie" get-or-create stays soft because a duplicate row is
 harmless. The oldest surviving row wins.
 
-Editing the percentages *should* change how the current period reads — a plan is
-prospective, unlike a budget, which is a historical commitment. The four percentages move
-together (the DB constrains them to sum to 100).
+The row is the plan *now*. Editing the percentages changes the current month and the ones
+after it, never the months before: `planning.record_percentages` (called by PATCH only when
+a percentage actually changed — the form resends all four) upserts an
+`allocation_plan_versions` row valid from today's month (unique per user and month, a second
+edit in the month replaces it). The first edit also writes the values until then from
+`HISTORY_START` (1900-01-01). Nothing was backfilled: a user with no version reads the live
+row everywhere, which is what they saw before. Readers take the version in force
+(`percentages_on`); a range spanning a change (`allocation_between` over a year) adds up each
+part's targets (`plan_segments`) and reports their share of the income as the bucket's
+percentage. Versions are per user, not per plan row, and have no soft delete. Lookback,
+operating-cash months and the source account stay unversioned: they only steer what is
+computed today. It used to rewrite every past month, so one edit changed a year of
+plan-vs-actual. The four percentages move together (the DB constrains them to sum to 100).
 
 ### An unknown average is `None`, never `0`
 `average_monthly_primary_expenses` returns `None` when there isn't one complete month of
@@ -943,7 +953,7 @@ Every figure comes from the code the screens use, never a second implementation:
 - **Summary**: `planning.allocation_between` (the planning page's allocation, over any range) and
   `necessity`'s spend/income aggregates, so repayments and advances aren't income, P.IVA
   income counts net of its taxes (the F24s aren't spend) and spend is the own share net of
-  returns. A past period is measured against **today's** plan percentages.
+  returns. A past period is measured against the percentages it had (see the plan's versions).
   The year's month-by-month table calls the same functions per month, on purpose, rather than a
   second GROUP BY that could drift.
 - **Net worth on a date**: `services/net_worth_timeline.py` is the `/portfolio/history` loop,

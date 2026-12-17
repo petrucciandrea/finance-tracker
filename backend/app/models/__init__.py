@@ -186,7 +186,8 @@ class Category(Base, SoftDeleteMixin):
     # that looks plausible. Expense categories only.
     # Note this is retroactive by construction: `parent_id` is patchable, so
     # re-parenting a subcategory rewrites past bucket reports through the
-    # inheritance chain. Same prospective nature as the allocation plan.
+    # inheritance chain. (The allocation plan's percentages, by contrast, are
+    # versioned by month: see `AllocationPlanVersion`.)
     necessity_level: Mapped[str | None] = mapped_column(String(20), nullable=True)
 
     # Income categories only. CSV import types rows purely by sign (see
@@ -459,13 +460,14 @@ class AllocationPlan(Base, TimestampMixin, SoftDeleteMixin):
     because a duplicate row is harmless. Callers take the oldest surviving
     row, which is deterministic whether or not a race ever happened.
 
-    Unlike `Budget`, which freezes everything except its limit, this is
-    deliberately mutable. A budget is a historical commitment ("in July my
-    limit was 200"); a plan is prospective ("this is how I want income
-    split now"), so editing the percentages *should* change how the current
-    period reads. The flip side is that it also changes how past periods
-    read — which is the honest behaviour for a planning tool, and is called
-    out in the API docs rather than hidden.
+    The row is the plan *now*. Editing the percentages changes how the
+    current month reads, and every month after it, but not the months
+    before: each change is also written to `allocation_plan_versions`, valid
+    from the month it was made in, and a past month reads the percentages it
+    had (`planning.plan_versions`). It used to rewrite every past month, so a
+    year of plan-vs-actual changed meaning with one edit. The other settings
+    (lookback, operating-cash months, source account) only steer what is
+    computed today and stay unversioned.
     """
 
     __tablename__ = "allocation_plans"
@@ -509,6 +511,45 @@ class AllocationPlan(Base, TimestampMixin, SoftDeleteMixin):
             name="ck_allocation_plans_percentages_sum",
         ),
         CheckConstraint("lookback_months between 1 and 60", name="ck_allocation_plans_lookback"),
+    )
+
+
+class AllocationPlanVersion(Base, TimestampMixin):
+    """
+    The four percentages as they were from `valid_from` (a month's first
+    day) until the next version. Written only when they change: a user who
+    never edits the plan has none, and the live plan then applies to every
+    month. The first edit also writes what applied until then, from
+    `HISTORY_START`, so the months before keep it.
+
+    Per user, not per plan row: `allocation_plans` may hold a harmless
+    duplicate (see above) and the history must not split across them. One
+    row per month (unique, written with ON CONFLICT): a second edit in the
+    same month replaces the first. No soft delete: a version is never
+    retired, only superseded.
+    """
+
+    __tablename__ = "allocation_plan_versions"
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("users.id"), nullable=False, index=True
+    )
+    valid_from: Mapped[date] = mapped_column(Date, nullable=False)
+    pct_primary: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False)
+    pct_useful: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False)
+    pct_discretionary: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False)
+    pct_savings: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False)
+
+    __table_args__ = (
+        CheckConstraint(
+            "pct_primary + pct_useful + pct_discretionary + pct_savings = 100",
+            name="ck_allocation_plan_versions_percentages_sum",
+        ),
+        CheckConstraint(
+            "extract(day from valid_from) = 1", name="ck_allocation_plan_versions_month_start"
+        ),
+        UniqueConstraint("user_id", "valid_from", name="uq_allocation_plan_versions_month"),
     )
 
 

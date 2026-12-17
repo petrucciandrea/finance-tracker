@@ -387,15 +387,25 @@ an emergency-fund target that look plausible and are wrong.
 of the allocation model's denominator — CSV import types rows by sign alone, so they all
 arrive as `income`.
 
-### The allocation plan is mutable; budgets are not
+### The allocation plan is mutable, but a past month keeps its percentages
 `allocation_plans` is get-or-created with the 50/25/15/10 preset on first read, and has
 **no unique index on `user_id`** on purpose: that would turn two concurrent first reads
 into a 500, whereas the "Varie" get-or-create stays soft because a duplicate row is
 harmless. The oldest surviving row wins.
 
-Editing the percentages *should* change how the current period reads — a plan is
-prospective, unlike a budget, which is a historical commitment. The four percentages move
-together (the DB constrains them to sum to 100).
+The row is the plan *now*. Editing the percentages changes the current month and the ones
+after it, never the months before: `planning.record_percentages` (called by PATCH only when
+a percentage actually changed — the form resends all four) upserts an
+`allocation_plan_versions` row valid from today's month (unique per user and month, a second
+edit in the month replaces it). The first edit also writes the values until then from
+`HISTORY_START` (1900-01-01). Nothing was backfilled: a user with no version reads the live
+row everywhere, which is what they saw before. Readers take the version in force
+(`percentages_on`); a range spanning a change (`allocation_between` over a year) adds up each
+part's targets (`plan_segments`) and reports their share of the income as the bucket's
+percentage. Versions are per user, not per plan row, and have no soft delete. Lookback,
+operating-cash months and the source account stay unversioned: they only steer what is
+computed today. It used to rewrite every past month, so one edit changed a year of
+plan-vs-actual. The four percentages move together (the DB constrains them to sum to 100).
 
 ### An unknown average is `None`, never `0`
 `average_monthly_primary_expenses` returns `None` when there isn't one complete month of
@@ -733,14 +743,28 @@ Provision sources are `(account)` = its cash, or `(account, asset)` = that holdi
 account source is earmarked: it can't fund a savings goal (409 both ways), can't be
 deleted (409), and its balance is left out of the survival budget's runway.
 
-The planning engine runs on **gross** income (`planning.income_base`): the 50/25/15/10
-buckets, the savings residual, the waterfall quota, the simulator and the survival budget's
-monthly income. The taxes reach it as spend, in the month of each F24. **Never also net
-them from income**: it was that way once (with F24s as transfers) and doing both counts every
-tax twice. The cost of the cash basis, accepted on purpose: a month of invoices reads as high
-savings, June and November read heavy, and the spend averages (operating-cash target,
-emergency fund, survival budget) include the taxes. The State's share can't climb the
-savings ladder meanwhile: the tax-provision rung comes before every pillar.
+The planning engine runs on income **net of the taxes** (`planning.income_base` =
+`income_components(...).net`): the 50/25/15/10 buckets, the savings residual, the waterfall
+quota, the simulator, the survival budget's monthly income and the summary report.
+`necessity.flat_rate_taxes` takes off each invoice whose income is in the base (same filters as
+`income_total`, dated with that movement, at its frozen rate) `invoice_total × needed_rate_on(its
+collection) + bollo`. `flat_rate.needed_rate_on` is the provision suggestion's `needed_rate`:
+the year's load plus next year's advances where this year's don't cover them (a first year
+≈ 45%, a steady one ≈ 24% at 78%/5%/26.23%), **before** margin and rounding and ignoring the
+user's own provision rates (those say what to set aside, not what is owed). By the collection
+date, not the issue date as the provision. It is an estimate: the INPS deduction and the real
+advances are only in `tax_liability`, which stays what net worth uses.
+
+The F24 movements are therefore **not spend for the plan**: `necessity.is_tax_payment` (a live
+`tax_payments` row points at the movement) keeps them out of `spend_by_necessity*`, hence out of
+the buckets, every average (operating-cash target, emergency fund, survival budget) and the
+summary report's categories. They stay expenses in "Tasse" for the transaction list, its
+summary and budgets. **Never count both** (net income and F24 as spend) **nor neither**. A
+"Tasse" expense nobody recorded as a payment (IMU, an unlinked F24) is ordinary spend. It was
+gross once, with the F24s as spend in their month: a month of invoices read as savings that were
+the State's, June and November read as losses, and the F24s inflated the emergency fund's target
+for money the provision already held. `AllocationStatus` carries `income_gross` and
+`income_taxes` next to `income_total` (the net base); the client reads them as optional.
 
 `users.work_type` only gates the UI. The API and the liability work regardless — turning
 the section off must not make a real debt vanish from net worth.
@@ -751,7 +775,8 @@ from `sdi_delivered_on` (SdI's delivery; NULL = the issue date), collected or no
 paid per **calendar quarter of delivery** (`tax_payments` component `stamp_duty`, kinds
 `q1`–`q4`, `fiscal_year` = the quarter's year; a CHECK keeps quarters and saldo/acconti apart).
 The €2 the client pays stays revenue; the €2 owed is in `tax_liability` (settled on its own in
-`tax_position`) and `cash_requirement`; its F24 is spend like the others.
+`tax_position`) and `cash_requirement`; the plan nets it off the income with the invoice's
+other taxes, and its F24 isn't spend there, like the others.
 
 Due dates (`stamp_duty_due_date`): end of the month after the quarter, February for the fourth,
 with the deferrals taken whenever allowed — Q1 < €5,000 goes with Q2, Q1 + Q2 < €5,000 with Q3
@@ -821,14 +846,16 @@ cached price = `None` and `has_unpriced_sources`, not 0 silently.
 
 ### The cascade distributes the operating surplus, taxes first
 The waterfall used to move only the month's quota (10% of net income). Now it distributes
-the larger of the quota still to place and pillar 1's **surplus**
+the larger of the quota still to place **plus the tax rung's gap** and pillar 1's **surplus**
 (`services/operating_cash.py`: balance of the accounts nothing claims − `operating_cash_months`
 × average spend − debits scheduled from them; None without a complete month of history, so
 "everything above zero" never sweeps the rent). Never the sum: the quota's money already sits
 in that surplus. With a default source account the budget is capped at what it holds, since
 every giroconto leaves it. The first rung is the **tax provision** (F24 requirement − what's
 scheduled from other accounts − what the provision holds), before the emergency fund: it is a
-debt. Its giroconto (`goal_id` null, `to_account_id` = a provision account) writes no
+debt. Its gap is owed on top of the quota, never out of it: the quota is a share of income
+already net of the taxes, so drawing the provision from it would charge them twice, to the
+goals. Its giroconto (`goal_id` null, `to_account_id` = a provision account) writes no
 `savings_allocations` row. The pillars, the waterfall and the portfolio rules' idle cash all
 read `operating_cash`, so "idle" is what the cascade finds no job for.
 
@@ -924,8 +951,9 @@ Every figure comes from the code the screens use, never a second implementation:
   and closing balance); the balances always cover every movement of the account. Over 10,000 rows
   is a 422 (narrow the period).
 - **Summary**: `planning.allocation_between` (the planning page's allocation, over any range) and
-  `necessity`'s spend/income aggregates, so repayments and advances aren't income and spend is
-  the own share net of returns. A past period is measured against **today's** plan percentages.
+  `necessity`'s spend/income aggregates, so repayments and advances aren't income, P.IVA
+  income counts net of its taxes (the F24s aren't spend) and spend is the own share net of
+  returns. A past period is measured against the percentages it had (see the plan's versions).
   The year's month-by-month table calls the same functions per month, on purpose, rather than a
   second GROUP BY that could drift.
 - **Net worth on a date**: `services/net_worth_timeline.py` is the `/portfolio/history` loop,

@@ -104,6 +104,9 @@ function Editor({ plan, onClose }: { plan: AllocationPlan; onClose: () => void }
         <p id="pct-total" role="status" className={`mt-1.5 text-[13px] font-bold tabular-nums ${totalOk ? 'text-ink-2' : 'text-neg'}`}>
           {totalOk ? '✓ Totale 100%' : `✕ Totale ${total.toLocaleString('it-IT', { maximumFractionDigits: 2 })}%: deve fare esattamente 100`}
         </p>
+        <p className="mt-1 text-[12px] text-ink-3">
+          Le nuove percentuali valgono da questo mese in poi: i mesi passati restano confrontati con quelle di allora.
+        </p>
       </div>
 
       <div className="grid gap-3 sm:grid-cols-2">
@@ -151,7 +154,7 @@ function Editor({ plan, onClose }: { plan: AllocationPlan; onClose: () => void }
   )
 }
 
-/** The 4-way split, editable. Changing it re-reads the current period — a plan is prospective. */
+/** The 4-way split, editable. A change applies from the current month on; past months keep theirs. */
 export function ModelEditor() {
   const { data: plan } = usePlan()
   const [editing, setEditing] = useState(false)

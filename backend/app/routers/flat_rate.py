@@ -606,8 +606,9 @@ def _write_payment_expense(
     """
     The movement of an F24 paid: an `expense`, on the cash basis. The tax is a
     debt from the day the invoice is collected (net worth, `tax_liability`)
-    and a cost on the day it is paid, so the spend reports and the planning
-    engine see it then, while the planning engine reads income gross.
+    and a cost on the day it is paid, so the transaction list and its summary
+    see it then. The planning engine doesn't (`necessity.is_tax_payment`): it
+    already took the taxes off the invoice's income, in the collection's month.
     Net worth doesn't move either way: the balance and the debt drop together.
 
     `category_id` already validated as the user's expense leaf; none = "Tasse".

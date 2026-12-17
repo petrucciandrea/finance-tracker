@@ -183,10 +183,11 @@ class TaxPayment(Base, TimestampMixin, SoftDeleteMixin):
     """
     One F24 line: a saldo or an acconto of either the imposta sostitutiva
     or the INPS contributions for a fiscal year, or one quarter's bollo on
-    the invoices. Paying from an account writes a one-sided `transfer`, not
-    an expense: the cost was already booked as a liability when the income
-    came in (or the invoice went out, for the bollo), and paying it only
-    swaps cash for a smaller debt.
+    the invoices. Paying from an account writes an `expense` (or links one
+    imported from the bank). Net worth doesn't move: the debt was booked when
+    the income came in (or the invoice went out, for the bollo), and paying
+    only swaps cash for a smaller debt. The planning engine leaves it out of
+    the spend, having taken the taxes off the income already.
 
     A payment can be `scheduled` before it is `paid`: a direct debit
     authorised on the AdE portal, or an F24 booked for a future date at the

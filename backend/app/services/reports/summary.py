@@ -4,8 +4,9 @@ savings, and the plan's 50/25/15/10 against what happened.
 
 Every figure comes from the functions the planning page uses (`necessity`,
 `planning.allocation_between`), so the report and the screen can't disagree on
-what counts as income (repayments and advances don't) or as spend (the own
-share only, returns netted in the month they come back).
+what counts as income (repayments and advances don't, P.IVA income counts net
+of its taxes) or as spend (the own share only, returns netted in the month they
+come back, F24s left out).
 """
 
 from datetime import UTC, date, datetime
@@ -130,7 +131,10 @@ def to_csv_bytes(report: SummaryReport) -> bytes:
     header = ["Sezione", "Voce", "Importo", "Obiettivo del piano", "% sul reddito del piano"]
     rows: list[list[Cell]] = [
         ["Totali", "Entrate", report.income_total, None, None],
-        ["Totali", "Entrate considerate dal piano", report.allocation.income_total, None, None],
+        ["Totali", "Imposte e contributi P.IVA (stima)", report.allocation.income_taxes, None,
+         None],
+        ["Totali", "Entrate nette considerate dal piano", report.allocation.income_total, None,
+         None],
         ["Totali", "Uscite", report.spend_total, None, None],
         ["Totali", "Risparmio", report.savings, None, None],
     ]

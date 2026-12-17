@@ -581,6 +581,9 @@ def test_the_tax_provision_comes_before_the_emergency_fund(
     gap = Decimal(rung["gap"])
 
     assert gap > 0
+    # The quota is a share of income net of taxes: the State's share comes on
+    # top of it, never out of it.
+    assert Decimal(body["budget"]) >= gap + Decimal(body["savings_quota"])
     # Asked for the 1st of the month, the requirement is still today's: the
     # balances include today's collection, so its taxes must be in too.
     first_of_month = client.get(

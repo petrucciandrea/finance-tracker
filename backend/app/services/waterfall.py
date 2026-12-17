@@ -52,6 +52,7 @@ from sqlalchemy.orm import Session, selectinload
 from app.models import Account, SavingsAllocation, SavingsGoal, User
 from app.schemas import (
     AccountAmount,
+    AllocationBucket,
     SavingsGoalKind,
     TargetMode,
     TaxProvisionRung,
@@ -74,6 +75,7 @@ from app.services.planning import (
     average_monthly_primary_expenses,
     get_or_create_plan,
     income_base,
+    percentages_on,
 )
 
 # A rung counts as funded here rather than at exactly 100% — see the
@@ -249,11 +251,12 @@ def compute_waterfall(db: Session, user: User, on_date: date_) -> WaterfallPlan:
     plan = get_or_create_plan(db, user)
     period_start, period_end = period_bounds("monthly", on_date)
 
-    # Gross of P.IVA taxes (they are spend when the F24 is paid). The
-    # State's share can't climb the ladder anyway: the tax-provision rung
-    # comes before every pillar.
+    # Net of P.IVA taxes: the quota is a share of what is the user's. The
+    # State's share is moved by the tax-provision rung, on top of the quota.
     income = income_base(db, user, date_from=period_start, date_to=period_end)
-    quota = _quantize(income * Decimal(str(plan.pct_savings)) / Decimal("100"))
+    # The month's own percentage: editing the plan later doesn't rewrite it.
+    pct_savings = percentages_on(db, user, plan, period_start)[AllocationBucket.savings]
+    quota = _quantize(income * pct_savings / Decimal("100"))
     allocated_already = allocated_in_period(db, user, period_start)
     # Clamped: deleting an income after executing its transfers would
     # otherwise make the remainder negative and invert the cascade.
@@ -307,15 +310,20 @@ def compute_waterfall(db: Session, user: User, on_date: date_) -> WaterfallPlan:
         )
         source_is_fallback = source_account is not None
     surplus = operating.surplus if is_current else None
-    budget = remaining
-    if surplus is not None and surplus > remaining:
+    tax_rung = _tax_provision_rung(db, user, now) if is_current else None
+    # The quota is a share of income net of taxes, so the provision's gap is
+    # owed on top of it: drawn from the quota, it would charge the taxes a
+    # second time, to the goals. Both already sit in the surplus, as ever.
+    floor = remaining + (tax_rung.gap if tax_rung is not None else Decimal("0"))
+    budget = floor
+    if surplus is not None and surplus > floor:
         budget = surplus
         if source_account is not None:
             # Every suggested giroconto leaves the source account: offering
             # more than it holds would only produce transfers that overdraw it.
             held = next((b for a, b in operating.accounts if a.id == source_account.id), None)
             if held is not None:
-                budget = max(remaining, min(budget, held))
+                budget = max(floor, min(budget, held))
     budget = _quantize(budget)
 
     # Where the money comes from, drawn in this order: the operating pool
@@ -340,7 +348,8 @@ def compute_waterfall(db: Session, user: User, on_date: date_) -> WaterfallPlan:
     cascade_closed = False
     rungs: list[_Rung] = []
 
-    tax_rung = _tax_provision_rung(db, user, now, remaining) if is_current else None
+    if tax_rung is not None:
+        tax_rung.allocated_amount = _quantize(min(remaining, tax_rung.gap))
     if tax_rung is not None and tax_rung.allocated_amount > 0:
         pieces = _draw(pools, tax_rung.allocated_amount, tax_rung.account_id)
         tax_rung.allocated_amount = _quantize(sum((a for _, a in pieces), Decimal("0")))
@@ -508,7 +517,7 @@ def _draw(
 
 
 def _tax_provision_rung(
-    db: Session, user: User, on_date: date_, budget: Decimal
+    db: Session, user: User, on_date: date_
 ) -> TaxProvisionRung | None:
     """
     The P.IVA provision before any goal: what the F24s will still ask for the
@@ -544,7 +553,7 @@ def _tax_provision_rung(
         target=target,
         current=_quantize(current),
         gap=_quantize(gap),
-        allocated_amount=_quantize(min(budget, gap)),
+        allocated_amount=Decimal("0"),  # set by the cascade, from its budget
         account_id=cash_ids[0],
         account_name=account.name if account else None,
     )

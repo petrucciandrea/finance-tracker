@@ -8,9 +8,15 @@ same convention as test_budgets.py. The averages deliberately look at
 before the month under test.
 """
 
+from datetime import date
 from decimal import Decimal
 
 from fastapi.testclient import TestClient
+from sqlalchemy.orm import Session
+
+from app.models import AllocationPlanVersion, User
+from app.services import planning
+from app.services.periods import add_months, month_start
 
 PLAN_URL = "/api/v1/planning/plan"
 STATUS_URL = "/api/v1/planning/allocation-status"
@@ -303,26 +309,113 @@ def test_status_clamps_negative_income_to_zero(
     assert Decimal(body["income_total"]) == Decimal("0.00")
 
 
+def _set_percentages(
+    client: TestClient, headers: dict, primary: str, useful: str, disc: str, savings: str
+) -> dict:
+    response = client.patch(
+        PLAN_URL,
+        json={
+            "pct_primary": primary,
+            "pct_useful": useful,
+            "pct_discretionary": disc,
+            "pct_savings": savings,
+        },
+        headers=headers,
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
 def test_status_uses_the_updated_percentages(client: TestClient, registered_user: dict) -> None:
     headers = registered_user["auth_headers"]
     account = _create_account(client, headers)
     salary = _create_category(client, headers, "Stipendio", "income")
-    _create_transaction(client, headers, account["id"], "1000.00", "2026-09-01", salary["id"])
+    today = date.today()
+    _create_transaction(client, headers, account["id"], "1000.00", today.isoformat(), salary["id"])
 
-    client.patch(
+    _set_percentages(client, headers, "70", "10", "10", "10")
+
+    body = client.get(f"{STATUS_URL}?date={today.isoformat()}", headers=headers).json()
+
+    assert Decimal(_bucket(body, "primary")["target_amount"]) == Decimal("700.00")
+    assert Decimal(_bucket(body, "primary")["percentage"]) == Decimal("70")
+
+
+def test_editing_the_plan_leaves_past_months_alone(
+    client: TestClient, registered_user: dict
+) -> None:
+    headers = registered_user["auth_headers"]
+    account = _create_account(client, headers)
+    today = date.today()
+    past = add_months(month_start(today), -2)
+    _create_transaction(client, headers, account["id"], "1000.00", past.isoformat())
+    _create_transaction(client, headers, account["id"], "2000.00", today.isoformat())
+
+    _set_percentages(client, headers, "40", "25", "15", "20")
+    # A second change in the same month replaces the first.
+    plan = _set_percentages(client, headers, "45", "20", "10", "25")
+    assert Decimal(plan["pct_savings"]) == Decimal("25")
+
+    before = client.get(f"{STATUS_URL}?date={past.isoformat()}", headers=headers).json()
+    assert Decimal(_bucket(before, "savings")["percentage"]) == Decimal("10")
+    assert Decimal(_bucket(before, "savings")["target_amount"]) == Decimal("100.00")
+    assert Decimal(_bucket(before, "primary")["target_amount"]) == Decimal("500.00")
+
+    now = client.get(f"{STATUS_URL}?date={today.isoformat()}", headers=headers).json()
+    assert Decimal(_bucket(now, "savings")["percentage"]) == Decimal("25")
+    assert Decimal(_bucket(now, "savings")["target_amount"]) == Decimal("500.00")
+
+    # The cascade's quota of that past month is still its 10%.
+    plan_then = client.get(
+        f"/api/v1/planning/waterfall?date={past.isoformat()}", headers=headers
+    ).json()
+    assert Decimal(plan_then["savings_quota"]) == Decimal("100.00")
+
+    # Each further change keeps the ones before it.
+    _set_percentages(client, headers, "50", "25", "15", "10")
+    again = client.get(f"{STATUS_URL}?date={past.isoformat()}", headers=headers).json()
+    assert Decimal(_bucket(again, "savings")["percentage"]) == Decimal("10")
+
+
+def test_resending_the_same_percentages_records_no_change(
+    client: TestClient, registered_user: dict, db_session: Session
+) -> None:
+    headers = registered_user["auth_headers"]
+    response = client.patch(
         PLAN_URL,
         json={
-            "pct_primary": "70",
-            "pct_useful": "10",
-            "pct_discretionary": "10",
+            "pct_primary": "50",
+            "pct_useful": "25",
+            "pct_discretionary": "15",
             "pct_savings": "10",
+            "lookback_months": 3,
         },
         headers=headers,
     )
+    assert response.status_code == 200, response.text
+    assert db_session.query(AllocationPlanVersion).count() == 0
 
-    body = client.get(f"{STATUS_URL}?date=2026-09-20", headers=headers).json()
 
-    assert Decimal(_bucket(body, "primary")["target_amount"]) == Decimal("700.00")
+def test_a_range_spanning_a_change_adds_up_each_parts_targets(
+    client: TestClient, registered_user: dict, db_session: Session
+) -> None:
+    headers = registered_user["auth_headers"]
+    account = _create_account(client, headers)
+    today = date.today()
+    this_month = month_start(today)
+    past = add_months(this_month, -2)
+    _create_transaction(client, headers, account["id"], "1000.00", past.isoformat())
+    _create_transaction(client, headers, account["id"], "3000.00", today.isoformat())
+    _set_percentages(client, headers, "40", "25", "15", "20")
+
+    user = db_session.query(User).filter(User.email == "test.user@example.com").one()
+    status = planning.allocation_between(db_session, user, past, today)
+
+    savings = next(b for b in status.buckets if b.bucket.value == "savings")
+    # 10% of 1000 before the change, 20% of 3000 after it.
+    assert savings.target_amount == Decimal("700.00")
+    # Shown as the share of the whole income it makes: 700 / 4000.
+    assert savings.percentage == Decimal("17.50")
 
 
 # ---------------------------------------------------------------------------

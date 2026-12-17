@@ -8,6 +8,7 @@ the `_get_owned_*` shape the other routers use.
 """
 
 from datetime import date as date_
+from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
@@ -131,6 +132,20 @@ def update_plan(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"The account «{source.name}» is closed",
             )
+
+    # Only a real change is a new version: the form sends the four back on
+    # every save, whatever else it changed.
+    if any(
+        field in update_data and Decimal(str(getattr(plan, field))) != update_data[field]
+        for field in _PERCENTAGE_FIELDS
+    ):
+        planning_service.record_percentages(
+            db,
+            current_user,
+            plan,
+            {field: update_data[field] for field in _PERCENTAGE_FIELDS},
+            date_.today(),
+        )
 
     for field, value in update_data.items():
         setattr(plan, field, value)

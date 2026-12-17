@@ -43,6 +43,7 @@ OWNED_TABLES: list[tuple[str, str]] = [
     ("physical_asset_valuations", _OF_ASSETS),
     ("physical_assets", _BY_USER),
     ("asset_transactions", _OF_ACCOUNTS),
+    ("allocation_plan_versions", _BY_USER),
     ("allocation_plans", _BY_USER),
     ("budgets", _BY_USER),
     (
